@@ -1,0 +1,1455 @@
+TO BE DONE IN FUTURE NOT NOW
+
+For Venom Candle, I would build this as a modular Order Flow Analytics Engine in C++, rather than implementing every indicator independently.
+
+Almost all these indicators can be derived from four underlying data sources:
+1. Tick trades: Every executed transaction, its price, quantity, timestamp and aggressor side.
+2. L2 Market Depth: Bid/Ask prices and quantities across your 50 available levels.
+3. Historical data: Previous ticks, candles, sessions and depth snapshots.
+4. Market context: Trading sessions, tick size, instrument metadata and options data where applicable.
+Since your TradingEngine already processes tick-level data, you have a good foundation.
+
+I'll explain the actual calculation logic, what data each indicator requires, and how I would implement it.
+Part 1. Build the common data engine first
+Before individual indicators, establish a common representation of market data.
+1. Tick data
+I would normalize your incoming data into something like:
+enum class AggressorSide : uint8_t {
+    Unknown,
+    Buy,
+    Sell
+};
+
+struct TradeTick {
+    int64_t timestamp_ns;
+    int32_t price_ticks;
+    uint32_t quantity;
+    AggressorSide side;
+};
+
+
+Use integer price ticks rather than floating-point prices. For example, if tick size is ₹0.05:
+- ₹100.00 = 2000 ticks.
+- ₹100.05 = 2001 ticks.
+- ₹100.10 = 2002 ticks.
+This avoids floating-point errors in price-level aggregation.
+2. Order book data
+struct DepthLevel {
+    int32_t price_ticks;
+    uint32_t quantity;
+    uint16_t order_count;
+};
+
+struct OrderBookSnapshot {
+    int64_t timestamp_ns;
+    DepthLevel bids[50];
+    DepthLevel asks[50];
+};
+
+
+order_count should only be populated if the broker provides it.
+3. Common price-level accumulator
+Almost every footprint and volume-profile indicator uses this:
+struct PriceLevelStats {
+    uint64_t total_volume = 0;
+    uint64_t ask_volume = 0;
+    uint64_t bid_volume = 0;
+    uint32_t trade_count = 0;
+};
+
+
+For every trade:
+- Add quantity to total volume.
+- If aggressive buy, add to ask volume.
+- If aggressive sell, add to bid volume.
+- Increment trade count.
+Then:
+\[
+Delta(P)=AskVolume(P)-BidVolume(P)
+\]
+
+This becomes the foundation for many indicators.
+
+Important: Use the broker's actual aggressor-side field if available. Otherwise infer it using quotes and trade-price rules. Trades inside the spread or with ambiguous classification should remain unknown rather than being incorrectly forced into buy or sell volume.
+
+Part 2. Market Profile / Auction Market Theory
+
+
+
+
+
+
+
+
+en.rattibha.com
+
+
+Market Profile answers:
+- Where did the market spend time?
+- Where was the market comfortable trading?
+- Where did it reject prices?
+- Where is the market trying to establish new value?
+1. TPO Profile
+Purpose: Count how many time periods traded at each price.
+
+Logic:
+1. Divide the trading session into 30-minute periods.
+2. Assign a letter to every period: A, B, C, D, etc.
+3. For each trade, identify its price and current period.
+4. Mark that price as visited during that period.
+5. Count unique periods per price.
+Example:
+Price	A	B	C	TPO Count
+100	X	X	X	3
+101	X	X		2
+102	X			1
+103		X	X	2
+104		X	X	2
+
+If price 100 traded during A, B and C, its TPO count is 3.
+
+Implementation:
+struct TPOLevel {
+    uint64_t period_mask = 0;
+    uint16_t count = 0;
+};
+
+
+For more than 64 periods, use a bitset or another suitable representation.
+
+Deduplicate visits within each period. One thousand trades at ₹100 during period A still contribute only one TPO.
+2. TPO POC
+Purpose: Find the price with the greatest TPO count.
+\[
+POC=\arg\max_P TPOCount(P)
+\]
+
+If multiple prices tie, define a deterministic tie-breaking rule, such as the one closest to the profile midpoint.
+3. TPO Value Area (VAH / VAL)
+Purpose: Find the price range containing approximately 70% of TPO activity.
+
+Algorithm:
+1. Start at TPO POC.
+2. Set target = 70% of total TPO counts.
+3. Compare the next price level above and below the current range.
+4. Add the side with the larger TPO count.
+5. Continue until the target is reached.
+The upper boundary becomes VAH and lower boundary becomes VAL.
+
+Note that TPO value area and volume-profile value area are different calculations because their underlying distributions differ.
+4. Initial Balance (IB)
+Purpose: Identify the initial session range.
+
+For NSE equities, a common configuration is the first hour, 9:15–10:15.
+\[
+IBHigh=\max(High_{9:15\rightarrow10:15})
+\]
+
+\[
+IBLow=\min(Low_{9:15\rightarrow10:15})
+\]
+
+After 10:15:
+- Track price above IB High.
+- Track price below IB Low.
+- Calculate IB extensions.
+For example:
+\[
+IBRange=IBHigh-IBLow
+\]
+
+A 1x extension above IB is:
+\[
+IBHigh+IBRange
+\]
+
+You can also support 0.5x, 1.5x and 2x extensions.
+5. IB Extension
+Track how far price moves outside the initial balance.
+\[
+UpperExtension=\frac{Price-IBHigh}{IBRange}
+\]
+
+\[
+LowerExtension=\frac{IBLow-Price}{IBRange}
+\]
+
+This helps identify whether the market is extending beyond its opening range.
+6. Single Prints
+Purpose: Find price levels visited in only one TPO period.
+
+Logic:
+1. Iterate through all TPO price levels.
+2. Find consecutive price levels with TPO count = 1.
+3. Identify the contiguous single-print region.
+4. Mark the region on the chart.
+You should distinguish between:
+- Single prints anywhere inside a profile.
+- Single-print tails at the high or low.
+- Single-print zones that have subsequently been revisited.
+A single print is not automatically support or resistance.
+7. Buying and Selling Tails
+Purpose: Identify rejection at the extremes.
+
+At the session high:
+- Look for a short upper tail.
+- Identify consecutive single-print levels.
+- Determine whether price was rejected from higher prices.
+At the session low, apply the opposite logic.
+
+Use configurable tail length and TPO criteria rather than assuming every single print is a valid tail.
+8. Poor High / Poor Low
+Purpose: Identify weak auction extremes.
+
+A poor high occurs when the profile has multiple TPO periods trading at the extreme high instead of a clean single-print tail.
+
+A poor low is the opposite.
+
+Algorithm:
+1. Find session high and low.
+2. Count TPOs at the extreme price.
+3. Inspect adjacent price levels.
+4. Flag the extreme if the auction lacks a clean excess structure.
+These are auction-quality classifications, not guaranteed reversal signals.
+9. Excess High / Excess Low
+Purpose: Detect rejection at a session extreme.
+
+Look for:
+- A narrow tail.
+- Single-print TPOs.
+- Limited trading at the extreme.
+- A subsequent move away from the extreme.
+You can calculate tail length in ticks and TPO periods, and let users configure what qualifies as excess.
+10. Naked POC
+Purpose: Track historical POCs that have not been revisited.
+
+Logic:
+1. At session close, save that session's POC.
+2. Keep a record of the price and session date.
+3. On every subsequent trade, check whether price touches that POC.
+4. Mark it as tested when touched.
+5. Keep untested POCs on the chart.
+Maintain separate records for TPO POC and Volume POC.
+11. Developing POC
+Continuously recalculate the current session POC as new trades arrive.
+
+For TPO, update when a new time bracket visits a price.
+
+For volume profile, update whenever volume is added to a price level.
+12. Developing VAH / VAL
+Use the same value-area expansion algorithm as the completed profile, but run it on current session data.
+
+Update when price-level volume or TPO counts change.
+13. Value Area Migration
+Purpose: Understand whether value is moving upward, downward or remaining stable.
+
+Store:
+struct SessionValue {
+    int32_t vah;
+    int32_t val;
+    int32_t poc;
+};
+
+
+Compare current and previous sessions:
+- Higher VAH, VAL and POC: upward value migration.
+- Lower VAH, VAL and POC: downward value migration.
+- Overlapping value areas: potentially balanced conditions.
+Don't classify migration from POC alone.
+14. Balance Area
+Purpose: Find consecutive sessions with overlapping value areas.
+
+For two sessions:
+\[
+Overlap=\max(0,\min(VAH_1,VAH_2)-\max(VAL_1,VAL_2))
+\]
+
+You can divide overlap by the smaller or larger value-area width to get an overlap percentage.
+
+When overlap exceeds your configured threshold, merge sessions into a multi-day balance region.
+
+Support 2-day, 3-day and larger balance areas.
+15. Naked POC and Developing Profile versus Composite Profile
+These should be separate modules.
+
+A composite profile aggregates volume or TPO activity over multiple sessions.
+
+For example:
+- Last 5 sessions.
+- Last 10 sessions.
+- Weekly profile.
+- Monthly profile.
+- User-selected date range.
+Never accidentally mix overnight and regular-session data when the user wants regular-session profiles.
+
+Part 3. Volume Profile Indicators
+
+
+
+
+
+
+
+
+phemex.com
+
+
+The primary difference:
+- TPO Profile counts time periods.
+- Volume Profile counts traded quantity.
+16. Volume POC
+Find the price with the highest executed volume.
+\[
+POC=\arg\max_P Volume(P)
+\]
+
+17. Volume VAH / VAL
+Use the same expansion algorithm as TPO Value Area, but use total volume at each price instead of TPO count.
+
+Target:
+\[
+Target=0.70\times TotalVolume
+\]
+
+Start at volume POC and expand outward.
+18. HVN — High Volume Node
+A price region with significantly higher volume than surrounding prices.
+
+Logic:
+1. Calculate volume per price.
+2. Smooth the distribution if necessary.
+3. Find local maxima.
+4. Compare each maximum with surrounding volume.
+5. Identify contiguous high-volume regions.
+Avoid using a fixed absolute volume threshold because instruments have different volume scales.
+19. LVN — Low Volume Node
+The opposite of HVN.
+
+Find local minima in the volume distribution.
+
+You can identify LVNs by comparing a price's volume with its neighboring price levels.
+
+LVNs can represent areas where the market previously traded relatively little.
+20. Developing Volume Profile
+Maintain an incremental map:
+std::unordered_map<int32_t, PriceLevelStats> profile;
+
+
+On every trade:
+profile[tick.price_ticks].total_volume += tick.quantity;
+
+
+Update ask and bid volume according to aggressor classification.
+
+This gives you a real-time profile without repeatedly processing all historical ticks.
+21. Session Volume Profile
+Reset the accumulator at the beginning of the configured session.
+
+Keep the completed session profile after market close.
+22. Composite Volume Profile
+Maintain a profile over a user-selected range of historical sessions.
+
+For each trade:
+composite[price].total_volume += quantity;
+
+
+When the selected range changes, rebuild or incrementally update the composite.
+23. Visible Range Volume Profile
+The user selects or views a chart range.
+
+Only trades within that range contribute to the profile.
+
+Use timestamps to determine whether trades belong to the visible range.
+24. Delta Volume Profile
+For each price, maintain:
+\[
+DeltaProfile(P)=AskVolume(P)-BidVolume(P)
+\]
+
+Render the horizontal profile with separate buying and selling portions.
+25. Volume Profile VWAP
+Strictly speaking, VWAP is usually a separate indicator, not a standard Volume Profile feature.
+\[
+VWAP=\frac{\sum Price_i\times Volume_i}{\sum Volume_i}
+\]
+
+Use actual execution price and quantity for trade-level VWAP.
+26. Anchored VWAP
+Same calculation, but begin accumulation at a selected timestamp or event.
+
+Examples:
+- Session open.
+- Swing low.
+- Swing high.
+- Major news event.
+- User-selected candle.
+Allow multiple independent anchors.
+
+Part 4. Footprint / Cluster Indicators
+
+
+
+
+
+
+
+
+mytradingtemplate.com
+
+
+This is where your tick-level infrastructure becomes particularly valuable.
+27. Bid x Ask Footprint
+At each price, display:
+Price	Bid Volume	Ask Volume
+100.00	500	800
+100.05	300	1,200
+100.10	900	400
+100.15	200	1,600
+
+For each candle:
+1. Group trades by price.
+2. Accumulate aggressive buy quantity.
+3. Accumulate aggressive sell quantity.
+4. Display them side by side.
+5. Calculate candle delta and total volume.
+You already have the fundamental infrastructure for this.
+28. Diagonal Imbalance
+Compare aggressive buying at one price with aggressive selling at the adjacent lower price.
+\[
+BuyImbalance(P)=
+\frac{Ask(P)}{Bid(P-TickSize)}
+\]
+
+For selling:
+\[
+SellImbalance(P)=
+\frac{Bid(P)}{Ask(P+TickSize)}
+\]
+
+Example:
+Price	Bid	Ask
+100.10	100	900
+100.05	200	
+
+Buy imbalance:
+\[
+900/200=4.5
+\]
+
+This is a 450% diagonal imbalance.
+
+If your threshold is 3:1, highlight it.
+29. Stacked Imbalance
+Purpose: Identify consecutive price levels with strong directional imbalance.
+
+Algorithm:
+1. Calculate buy and sell diagonal imbalance at every price.
+2. Apply a minimum volume filter.
+3. Flag levels exceeding the ratio threshold.
+4. Find consecutive qualifying price levels.
+5. Require a configurable minimum count, such as 3.
+6. Draw a stacked imbalance region.
+Important: Do not simply divide by zero or produce infinity when the opposing volume is zero.
+
+Use configurable minimum volume and denominator floors, and optionally classify zero-opposing-volume levels separately.
+30. Horizontal Imbalance
+Compare bid and ask volume at the same price.
+\[
+Ratio(P)=\frac{\max(Ask(P),Bid(P))}
+{\min(Ask(P),Bid(P))}
+\]
+
+This is different from diagonal imbalance.
+
+Use it as a separate configurable mode.
+31. Delta
+\[
+Delta=AskVolume-BidVolume
+\]
+
+Positive delta means more aggressive buying; negative delta means more aggressive selling.
+32. Delta Percentage
+\[
+Delta\%=
+\frac{AskVolume-BidVolume}
+{AskVolume+BidVolume}\times100
+\]
+
+This normalizes delta across different volume levels.
+33. Cumulative Volume Delta (CVD)
+\[
+CVD_t=CVD_{t-1}+Delta_t
+\]
+
+You can provide:
+- Session CVD.
+- Daily CVD.
+- Continuous CVD.
+- Anchored CVD.
+- Bar CVD.
+Be careful with session resets and historical reconstruction.
+34. Bar Delta
+Calculate delta independently for each candle.
+\[
+BarDelta=BarAskVolume-BarBidVolume
+\]
+
+35. Maximum Delta / Minimum Delta
+These should be calculated using running delta within a candle, not simply the maximum and minimum price-level delta.
+
+Example:
+- Running delta: +100, +250, +180, -50.
+- Maximum delta = +250.
+- Minimum delta = -50.
+36. Delta Divergence
+Compare price movement against CVD.
+
+Example:
+- Price makes a higher high.
+- CVD makes a lower high.
+This is bearish delta divergence.
+
+Implement swing detection with configurable lookback and compare corresponding swing points.
+
+Do not compare arbitrary candle highs with unrelated CVD points.
+37. Unfinished Auction
+At the high and low of a footprint:
+- Examine bid and ask execution at the extreme.
+- Flag when both sides have traded at the extreme.
+- Apply configurable volume thresholds.
+For conventional futures footprint interpretation, a finished auction often has no aggressive buying at the high or no aggressive selling at the low. Exact definitions vary by platform.
+38. Volume Exhaustion
+Look for declining aggressive participation as price makes new extremes.
+
+For example:
+- Price makes a higher high.
+- Ask volume at successive highs decreases.
+- Delta momentum weakens.
+- Price stops progressing.
+Use a combination of volume, delta and price movement rather than just low volume.
+39. Footprint POC
+For each candle:
+\[
+POC=\arg\max_P(Ask(P)+Bid(P))
+\]
+
+Highlight the price level with the largest total traded volume.
+
+Part 5. Absorption and Exhaustion Indicators
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+11
+
+
+
+
+
+
+
+
+
+
+
+This is one of the most important modules for Venom Candle.
+
+Remember Ashwin's explanation:
+What was the size of the size, and what happened to price once that size came in?
+
+That is essentially what this module should measure.
+40. Buy Absorption
+Purpose: Detect passive sellers absorbing aggressive buyers.
+
+Example:
+- Price = ₹100.
+- Aggressive buyers execute 20,000 shares at the Ask.
+- Price barely moves.
+- Ask liquidity repeatedly replenishes.
+This suggests potential buy absorption.
+
+Implementation:
+1. Accumulate aggressive buy volume at each price.
+2. Measure price movement after that volume executes.
+3. Compare executed volume against price progress.
+4. Check whether ask-side liquidity replenishes.
+5. Calculate an absorption score.
+One possible score:
+\[
+AbsorptionScore=
+\frac{AggressiveBuyVolume}
+{1+PriceProgressTicks}
+\]
+
+Normalize it by historical volume and volatility to make it comparable across instruments.
+41. Sell Absorption
+The opposite:
+- Aggressive sellers repeatedly hit the Bid.
+- Large volume executes.
+- Price fails to move lower.
+- Bid liquidity replenishes.
+This suggests passive buyers absorbing aggressive selling.
+42. Absorption Ratio
+Measure how much aggressive volume executes relative to price movement.
+
+For buying:
+\[
+AR_{buy}=
+\frac{BuyVolume}
+{\max(1,UpwardProgressTicks)}
+\]
+
+For selling:
+\[
+AR_{sell}=
+\frac{SellVolume}
+{\max(1,DownwardProgressTicks)}
+\]
+
+A high ratio means significant aggressive volume has been executed with little price progress.
+
+Use a rolling baseline or percentile threshold to determine what counts as unusually high.
+43. Absorption Zones
+Instead of showing one absorption signal, track an entire price region.
+
+Logic:
+1. Detect potential absorption.
+2. Record price, volume, side and timestamp.
+3. Observe whether repeated absorption occurs nearby.
+4. Merge nearby detections into a zone.
+5. Track whether the zone holds, breaks or becomes invalidated.
+Example:
+
+
+
+
+
+
+
+
+bookmap.com
+
+
+Store:
+struct AbsorptionZone {
+    int32_t low_price;
+    int32_t high_price;
+    uint64_t aggressive_volume;
+    uint64_t opposing_volume;
+    uint32_t events;
+    bool bullish;
+    bool active;
+};
+
+
+44. Buying Exhaustion
+Detect situations where buyers lose participation near a high.
+
+Possible conditions:
+- Price continues making higher highs.
+- Aggressive buy volume decreases.
+- Trade velocity declines.
+- Delta weakens.
+- Price progress becomes smaller.
+45. Selling Exhaustion
+Reverse the buying-exhaustion logic.
+- Price makes lower lows.
+- Aggressive selling declines.
+- Trade velocity decreases.
+- Downward progress weakens.
+46. Delta Failure
+This is particularly useful.
+
+Example:
+- Delta = +15,000.
+- Price barely increases.
+- Large volume is traded.
+- Sellers continuously replenish liquidity.
+The aggressive buyers are failing to produce price progress.
+
+Calculate:
+\[
+DeltaEfficiency=
+\frac{PriceChangeTicks}
+{\max(1,|Delta|)}
+\]
+
+Normalize this by instrument and historical activity.
+
+Low positive delta efficiency combined with strong positive delta can indicate potential buy-side absorption.
+47. Stacked Absorption
+Detect absorption at multiple consecutive price levels.
+
+Logic:
+1. Calculate absorption score per price.
+2. Apply minimum executed volume.
+3. Identify consecutive qualifying levels.
+4. Group them into a zone.
+5. Track whether price subsequently moves away or breaks through.
+48. Trapped Buyers
+Purpose: Identify buyers who entered a breakout but could not sustain it.
+
+Example:
+1. Price breaks above resistance.
+2. Aggressive buyers enter.
+3. Delta becomes strongly positive.
+4. Price cannot sustain above resistance.
+5. Price falls back below the breakout level.
+Flag a potential trapped-buyer region.
+
+You can record:
+- Breakout price.
+- Maximum price reached.
+- Aggressive buy volume.
+- Delta during breakout.
+- Time spent above resistance.
+- Subsequent return below resistance.
+49. Trapped Sellers
+The reverse:
+1. Price breaks below support.
+2. Aggressive sellers enter.
+3. Delta becomes negative.
+4. Price cannot continue lower.
+5. Price reclaims support.
+Potentially trapped short sellers may fuel the reversal.
+50. Failed Auction
+An attempted auction into new territory fails.
+
+For example:
+- Price moves above previous session high.
+- Buyers attempt to establish higher prices.
+- Price cannot sustain trading above the high.
+- Price returns into the previous range.
+Combine:
+- Previous session high/low.
+- Current price.
+- TPO acceptance.
+- Volume development.
+- Delta.
+- Subsequent price movement.
+Do not classify every failed breakout as a failed auction without considering context.
+51. Initiative Failure
+Detect aggressive buying or selling that fails to produce the expected movement.
+
+For initiative buying:
+- Price is above value.
+- Aggressive buying increases.
+- Price stops progressing.
+- Price returns into value.
+For initiative selling, reverse the conditions.
+
+This is one of the most useful ways to connect Market Profile with Footprint.
+
+Part 6. DOM and Liquidity Indicators
+
+
+
+
+
+
+
+
+bookmap.com
+
+
+This module should consume your L2 snapshots.
+
+One important distinction: L2 shows aggregated resting quantities, not the identity of individual traders or the full queue history.
+52. DOM Imbalance
+Calculate total bid and ask quantities across selected depth levels.
+\[
+BidDepth=\sum_{i=1}^{N}BidQty_i
+\]
+
+\[
+AskDepth=\sum_{i=1}^{N}AskQty_i
+\]
+
+Then:
+\[
+Imbalance=
+\frac{BidDepth-AskDepth}
+{BidDepth+AskDepth}
+\]
+
+Example:
+- Bid depth = 50,000.
+- Ask depth = 20,000.
+\[
+Imbalance=\frac{50000-20000}{70000}=0.4286
+\]
+
+Positive imbalance indicates greater displayed bid quantity.
+
+Negative imbalance indicates greater displayed ask quantity.
+
+Allow users to select 5, 10, 20 or 50 levels.
+53. Liquidity Heatmap
+Purpose: Visualize resting liquidity over time.
+
+Logic:
+1. Receive each depth snapshot.
+2. Extract bid and ask quantities at every price.
+3. Store price, timestamp and quantity.
+4. Convert quantity into color intensity.
+5. Draw horizontal price bands over time.
+6. Update the bands as new snapshots arrive.
+
+
+
+
+
+
+
+
+bookmap.com
+
+
+Use logarithmic intensity or percentile normalization so that a single huge order doesn't make every other level invisible.
+54. Liquidity Stacking
+Detect increasing resting liquidity.
+
+At a specific price:
+\[
+StackingRate=
+\frac{CurrentLiquidity-PreviousLiquidity}
+{\Delta t}
+\]
+
+Example:
+- Previous bid quantity = 1,000.
+- Current bid quantity = 5,000.
+- Time difference = 1 second.
+Stacking rate = +4,000 units/second.
+
+Track both absolute quantity changes and percentage changes.
+55. Liquidity Pulling
+Detect disappearing resting liquidity.
+\[
+PullingRate=
+\frac{PreviousLiquidity-CurrentLiquidity}
+{\Delta t}
+\]
+
+Example:
+- Previous ask quantity = 10,000.
+- Current ask quantity = 2,000.
+8,000 units disappeared.
+
+However, don't immediately call this spoofing. Some liquidity may have been executed, cancelled, modified or shifted outside the visible 50 levels.
+
+You should reconcile book changes with executed trades whenever possible.
+56. Iceberg Detection
+Purpose: Identify potential hidden liquidity through repeated replenishment.
+
+Example:
+- Displayed ask quantity = 500.
+- Buyers execute 500.
+- Ask quantity returns to 500.
+- Another 500 executes.
+- The process repeats.
+Possible iceberg detection logic:
+1. Track executions at each price.
+2. Track displayed liquidity at that price.
+3. Detect replenishment after execution.
+4. Count replenishment events.
+5. Measure cumulative executed quantity.
+6. Compare cumulative execution with maximum displayed quantity.
+Example:
+\[
+ReplenishmentRatio=
+\frac{CumulativeExecutedVolume}
+{MaximumDisplayedQuantity}
+\]
+
+A large ratio combined with repeated replenishment is a potential iceberg signal.
+
+This is heuristic detection, not proof of a hidden order.
+57. Large Limit Orders
+Compare resting quantity against historical quantity at comparable prices.
+\[
+RelativeLiquidity=
+\frac{CurrentDepth}
+{HistoricalMedianDepth}
+\]
+
+If relative liquidity is unusually high, flag it.
+
+Use a rolling percentile rather than a fixed quantity threshold.
+58. Liquidity Walls
+Find unusually large concentrations of resting liquidity.
+
+Logic:
+1. Examine the top 50 levels.
+2. Calculate relative liquidity.
+3. Group adjacent price levels.
+4. Calculate total quantity per group.
+5. Highlight unusually large clusters.
+A wall should be tracked over time, not treated as a permanent support or resistance level.
+59. Order Book Pressure
+Combine bid and ask liquidity with proximity to current price.
+
+For example:
+\[
+Pressure=
+\sum_{i=1}^{N}w_i(BidQty_i-AskQty_i)
+\]
+
+Where \(w_i\) decreases with distance from the best bid/ask.
+
+This gives nearer liquidity more weight.
+60. Microprice
+A useful short-term order-book indicator.
+
+Using best bid and best ask:
+\[
+Microprice=
+\frac{AskPrice\times BidQty+
+BidPrice\times AskQty}
+{BidQty+AskQty}
+\]
+
+Example:
+- Bid = 100, quantity 1,000.
+- Ask = 100.05, quantity 100.
+\[
+Microprice=
+\frac{100.05(100)+100(1000)}{1100}
+\]
+
+This produces a price closer to the Ask, reflecting greater displayed bid-side size.
+
+Microprice is a short-term book-pressure estimate, not a guaranteed prediction.
+61. Spread Indicator
+\[
+Spread=BestAsk-BestBid
+\]
+
+You can also display:
+- Spread in ticks.
+- Spread in basis points.
+- Average spread.
+- Maximum spread.
+- Spread volatility.
+62. Depth Imbalance
+Similar to DOM imbalance, but calculate it separately for each depth level or group of levels.
+
+Example:
+Levels	Bid	Ask	Imbalance
+1–5	10,000	5,000	+0.33
+6–10	8,000	12,000	-0.20
+11–20	20,000	10,000	+0.33
+
+This lets users see where the imbalance exists rather than just showing one aggregate number.
+63. Liquidity Absorption
+Combine L2 and tick executions.
+
+Example:
+- Bid displays 5,000 quantity.
+- Aggressive sellers execute 4,000.
+- Bid quantity replenishes.
+- Price doesn't decline.
+This suggests potential passive buy-side absorption.
+64. Spoofing Alerts
+You cannot reliably prove spoofing using ordinary L2 snapshots.
+
+But you can build a suspicious-liquidity detector:
+1. Detect unusually large resting orders.
+2. Track how long they remain.
+3. Measure cancellations as price approaches.
+4. Check whether they were executed or disappeared.
+5. Calculate repeated placement/cancellation patterns.
+Output a suspicious activity score, never a definitive spoofing label.
+
+Part 7. Time & Sales / Tape Reading
+
+
+
+
+
+
+
+
+nexusfi.com
+
+
+65. Big Trades
+Detect trades whose quantities are unusually large.
+
+A simple threshold:
+\[
+Threshold=K\times MedianTradeSize
+\]
+
+For example, if median trade size is 20 shares and K = 10, flag trades above 200 shares.
+
+Better: use rolling percentiles or size distributions separated by instrument and time of day.
+66. Large Trade Clusters
+Detect multiple large transactions occurring:
+- At the same price.
+- Within a short time window.
+- In the same direction.
+Implementation:
+1. Detect big trades.
+2. Store them in a time window.
+3. Group nearby executions.
+4. Calculate total volume and delta.
+5. Draw a cluster bubble.
+67. Trade Velocity
+\[
+TradeVelocity=
+\frac{NumberOfTrades}{TimeWindow}
+\]
+
+For example, number of executions per second.
+
+Use a rolling one-second or five-second window.
+68. Volume Velocity
+\[
+VolumeVelocity=
+\frac{ExecutedVolume}{TimeWindow}
+\]
+
+This measures how quickly volume is entering the market.
+
+It is different from trade velocity because one large trade can generate high volume velocity with low trade count.
+69. Aggressive Buy Volume
+Sum all trades classified as aggressive buying over a selected period.
+\[
+AggressiveBuyVolume=\sum BuyTradeQty
+\]
+
+70. Aggressive Sell Volume
+\[
+AggressiveSellVolume=\sum SellTradeQty
+\]
+
+71. Trade Size Distribution
+Maintain a histogram of execution sizes.
+
+Example:
+Size range	Number of trades
+1–10	500
+11–50	300
+51–100	100
+101–500	30
+500+	5
+
+This is more informative than only displaying the largest trade.
+72. Sweep Detection
+Detect aggressive transactions consuming multiple price levels.
+
+Example:
+- Aggressive buyer executes at 100.00.
+- Then 100.05.
+- Then 100.10.
+- Then 100.15.
+Group consecutive aggressive executions across price levels within a configurable time window.
+
+However, ordinary trade prints alone may not prove that one parent order swept the book. Label this as a possible sweep.
+73. Large Trade Alerts
+Create configurable alert conditions:
+- Trade quantity above threshold.
+- Trade value above threshold.
+- Large buy or sell cluster.
+- Large trade near VAH/VAL.
+- Large trade near a liquidity wall.
+- Large trade with significant price movement.
+74. Consecutive Aggression
+Track consecutive aggressive buys or sells.
+
+Example:
+- 10 consecutive aggressive buy executions.
+- Total quantity = 5,000.
+- Duration = 2 seconds.
+You can calculate:
+- Consecutive trade count.
+- Total executed quantity.
+- Duration.
+- Average size.
+- Resulting price movement.
+This helps distinguish persistent aggression from isolated large trades.
+
+Part 8. Advanced Order Flow Indicators
+These indicators combine the previous modules.
+75. CVD Divergence
+Use price swing highs/lows and CVD swing highs/lows.
+- Higher price high + lower CVD high = bearish divergence.
+- Lower price low + higher CVD low = bullish divergence.
+Use configurable swing detection, not just the previous candle.
+76. Delta Rotation
+Track the transition between positive and negative delta.
+
+Example:
+- Delta +5,000.
+- Delta +3,000.
+- Delta +500.
+- Delta -2,000.
+Buying aggression is weakening and selling aggression has taken over.
+
+You can calculate rotation using changes in delta:
+\[
+DeltaChange_t=Delta_t-Delta_{t-1}
+\]
+
+77. Delta Momentum
+Calculate the rate of change in delta.
+\[
+DeltaMomentum=
+\frac{Delta_t-Delta_{t-n}}{n}
+\]
+
+You can smooth it using an EMA.
+78. CVD Trend
+Apply trend analysis to cumulative delta:
+- Higher highs and higher lows.
+- Lower highs and lower lows.
+- Sideways movement.
+You can also use moving averages or regression slope.
+79. Footprint Reversal Patterns
+Build a pattern detector using combinations of:
+- Delta divergence.
+- Absorption.
+- Stacked imbalance.
+- Exhaustion.
+- Unfinished auction.
+- Price rejection.
+Don't make a reversal indicator based on a single footprint condition.
+80. Liquidity Sweep
+Identify price moving through a previously significant liquidity region.
+
+Logic:
+1. Track historical liquidity concentrations.
+2. Observe price approaching them.
+3. Detect aggressive executions through the region.
+4. Determine whether liquidity was consumed or pulled.
+5. Check subsequent price acceptance or rejection.
+This should be distinguished from a conventional stop-loss sweep, which cannot be directly identified from L2 data alone.
+81. Failed Breakout Detector
+Combine:
+- Previous swing high/low.
+- VAH/VAL.
+- Breakout volume.
+- Delta.
+- Price acceptance.
+- Return into previous range.
+For example:
+Price breaks resistance
+        |
+Aggressive buying increases
+        |
+Price fails to progress
+        |
+Price returns below resistance
+        |
+Potential failed breakout
+
+
+82. Initiative vs. Responsive Detector
+Combine Market Profile with execution data.
+
+Example initiative buying:
+- Price above previous VAH.
+- Volume develops above value.
+- Positive delta.
+- Aggressive buying causes upward expansion.
+Example responsive selling:
+- Price above previous VAH.
+- Aggressive sellers enter.
+- Price moves back toward value.
+- Higher prices fail to attract acceptance.
+The indicator should output a classification with supporting evidence, not a binary signal based on location alone.
+83. Absorption-to-Expansion
+This is particularly interesting for your platform.
+
+Detect:
+1. Heavy aggressive buying.
+2. Little upward price movement.
+3. Repeated ask-side replenishment.
+4. Absorption persists.
+5. Sellers withdraw or buyers overcome the liquidity.
+6. Price begins expanding upward.
+The reverse applies for downward expansion.
+
+This can become a useful historical event marker.
+
+Part 9. Options and Derivatives Indicators
+
+
+
+
+
+
+
+
+zerogex.io
+
+
+These require options-chain data, not just ordinary equity tick and L2 data.
+84. Gamma Exposure (GEX)
+Estimate aggregate gamma exposure using options open interest.
+
+A simplified convention:
+\[
+GEX=\sum_i
+OI_i\times Gamma_i\times LotSize_i\times S^2
+\]
+
+Here:
+- \(OI_i\) = Open interest.
+- \(Gamma_i\) = Option gamma per unit of underlying.
+- \(S\) = Underlying price.
+The actual signed dealer exposure requires assumptions about dealer positioning. Open interest alone does not reveal whether dealers are long or short gamma.
+85. Gamma Flip
+Find the underlying price at which estimated aggregate signed dealer gamma exposure changes sign.
+
+Algorithm:
+1. Obtain option-chain data.
+2. Calculate gamma exposure at different underlying prices.
+3. Sum across strikes and expiries.
+4. Find where aggregate exposure crosses zero.
+5. Display that level.
+86. Call Wall
+Find the strike with the highest call open interest or call gamma concentration.
+
+Allow both OI-based and gamma-based versions.
+87. Put Wall
+Same calculation for put open interest or put gamma concentration.
+88. OI Change
+\[
+OIChange=CurrentOI-PreviousOI
+\]
+
+Track changes in open interest per strike.
+
+Do not assume rising OI always means new long positions; every open contract has both a buyer and seller.
+89. Volume/OI Ratio
+\[
+Ratio=\frac{TradingVolume}{OpenInterest}
+\]
+
+Use it to identify unusually active strikes.
+90. Max Pain
+For each possible expiry settlement price:
+1. Calculate call intrinsic value for every strike.
+2. Calculate put intrinsic value.
+3. Multiply by OI and contract multiplier.
+4. Sum payouts.
+5. Find the settlement price minimizing aggregate payout.
+This is a theoretical payout calculation, not a reliable expiry prediction.
+91. IV Skew
+Compare implied volatility across strikes.
+
+For example:
+- 25-delta call IV.
+- ATM IV.
+- 25-delta put IV.
+Display the differences and changes over time.
+92. Delta Exposure
+Estimate aggregate option delta exposure using:
+\[
+DeltaExposure=\sum_i OI_i\times Delta_i\times LotSize_i
+\]
+
+Again, signed dealer exposure needs positioning assumptions.
+93. Charm and Vanna
+These are Greeks describing changes in option delta.
+- Charm: Change in delta with time.
+- Vanna: Change in delta with implied volatility.
+You need a proper option-pricing model and inputs for each option.
+
+Part 10. How I would architect all of this in Venom Candle
+I strongly recommend separating calculations from chart rendering.
+
+Don't implement each indicator inside the chart component. Your C++ engine should calculate indicator values and publish results. The frontend should only visualize them and handle configuration.
+Venom Candle Analytics Architecture
+Market Data Ingestion
+
+Tick trades + L2 snapshots + historical data
+
+
+Data Normalization
+
+Price ticks, timestamps, aggressor classification
+
+
+Core Analytics Engine
+Trade Analytics
+
+Footprint, delta, CVD, big trades
+
+
+Profile Analytics
+
+TPO, Volume Profile, VAH, VAL
+
+
+Liquidity Analytics
+
+DOM, heatmap, icebergs, pulling
+
+
+Auction Analytics
+
+Absorption, exhaustion, trapped traders
+
+
+
+
+
+Event Detection & Indicator API
+
+Calculated values, zones, alerts, historical events
+
+
+Venom Candle Frontend
+
+Charts, overlays, heatmaps, footprint, panels, alerts
+
+
+Recommended C++ module structure
+I would organize the engine like this:
+TradingEngine/
+│
+├── analytics/
+│   ├── core/
+│   │   ├── market_data.h
+│   │   ├── price_level.h
+│   │   ├── session_manager.h
+│   │   └── rolling_statistics.h
+│   │
+│   ├── footprint/
+│   │   ├── footprint.h
+│   │   ├── imbalance.h
+│   │   ├── stacked_imbalance.h
+│   │   └── delta.h
+│   │
+│   ├── volume_profile/
+│   │   ├── volume_profile.h
+│   │   ├── composite_profile.h
+│   │   └── hvn_lvn.h
+│   │
+│   ├── market_profile/
+│   │   ├── tpo.h
+│   │   ├── value_area.h
+│   │   ├── initial_balance.h
+│   │   └── auction_structure.h
+│   │
+│   ├── absorption/
+│   │   ├── absorption.h
+│   │   ├── exhaustion.h
+│   │   └── trapped_traders.h
+│   │
+│   ├── liquidity/
+│   │   ├── dom_imbalance.h
+│   │   ├── liquidity_heatmap.h
+│   │   ├── iceberg_detector.h
+│   │   └── liquidity_sweeps.h
+│   │
+│   ├── tape/
+│   │   ├── big_trades.h
+│   │   ├── trade_velocity.h
+│   │   └── sweep_detector.h
+│   │
+│   └── advanced/
+│       ├── failed_auction.h
+│       ├── initiative_responsive.h
+│       └── absorption_expansion.h
+
+
+These can initially be header/source pairs rather than separate libraries.
+Important implementation decisions
+There are some things I would be particularly careful about in your engine.
+
+1. Don't repeatedly iterate over historical ticks.
+
+For real-time calculations, maintain incremental accumulators.
+
+For example, when a new trade arrives, update:
+- Price-level volume.
+- Candle delta.
+- Session CVD.
+- Volume profile.
+- Trade velocity.
+- Big-trade detection.
+Don't recalculate all of these from the beginning every time a tick arrives.
+
+2. Separate raw data from derived data.
+
+Keep raw ticks and L2 snapshots available for historical reconstruction. Indicator calculations should be reproducible from the same input data.
+
+3. Make thresholds configurable.
+
+For example:
+Stacked Imbalance
+    Ratio: 3.0
+    Minimum Volume: 100
+    Consecutive Levels: 3
+
+Absorption
+    Minimum Aggressive Volume: 1000
+    Maximum Price Progress: 2 ticks
+
+Big Trades
+    Size Percentile: 99
+
+
+These are example defaults, not universal trading thresholds.
+
+4. Store events, not just indicator values.
+
+For example, an absorption event should contain:
+- Timestamp.
+- Price range.
+- Direction.
+- Executed volume.
+- Price movement.
+- Liquidity replenishment.
+- Detection confidence.
+This will allow you to build historical markers, alerts and replay functionality.
+
+5. Handle data quality explicitly.
+
+Your Fyers depth feed has only 50 levels. That means:
+- You cannot see liquidity beyond those levels.
+- You cannot reliably identify individual orders from aggregated quantities.
+- You cannot reconstruct every cancellation or modification between snapshots.
+- You cannot prove institutional participation from trade size alone.
+Make these limitations visible in the analytics rather than presenting inferred events as facts.
+
+Part 11. What I would build first
+My recommended implementation order
+Phase	Features
+1	Footprint, Delta, CVD, diagonal imbalance
+2	Stacked imbalance, Big Trades, trade velocity
+3	TPO, VAH/VAL, IB, Single Prints
+4	HVN/LVN, Composite Profile, Naked POC
+5	Absorption, Exhaustion, Trapped Traders
+6	Liquidity Heatmap, Stacking/Pulling, DOM Imbalance
+7	Iceberg heuristics, Liquidity Sweeps, Microprice
+8	Failed Auctions, Initiative/Responsive, Absorption-to-Expansion
+9	Options GEX, Gamma Flip, Call/Put Walls
+
+One additional recommendation: build a historical replay test for every indicator before exposing it as a live trading signal. For example, an absorption event should only use trades and order-book snapshots available up to that timestamp. Otherwise, you can accidentally introduce look-ahead bias.
+
+The most important distinction: An indicator calculates something; an event detector interprets several measurements together. Keep those two layers separate. This will make Venom Candle much more extensible and will let users create their own indicators using your tick-level data.
+
+I would start by implementing the shared analytics core and then build Footprint, Imbalance, Absorption and Market Profile on top of it.

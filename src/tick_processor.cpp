@@ -13,16 +13,77 @@
 #include "volume_profile.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
-static std::string volumeNumber(double value)
+namespace {
+std::string volumeNumber(double value)
 {
     char buffer[64];
     std::snprintf(buffer, sizeof(buffer), "%.12g", value);
     return buffer;
+}
+std::array<TimeSalesTrade, MAX_TIME_SALES_ROWS> timeSalesRows{};
+std::mutex timeSalesMutex;
+std::condition_variable timeSalesReady;
+uint64_t timeSalesSequence = 0;
+
+std::string timeSalesJson(const TimeSalesTrade& trade)
+{
+    return "{\"type\":\"time_sales\",\"symbol\":\"" + trade.symbol
+        + "\",\"sequence\":" + std::to_string(trade.sequence)
+        + ",\"time\":" + std::to_string(trade.time)
+        + ",\"volume\":" + volumeNumber(trade.volume)
+        + ",\"price\":" + volumeNumber(trade.price) + "}";
+}
+}
+
+void startTimeSalesPublisher()
+{
+    std::thread([] {
+        uint64_t next = 1;
+        for (;;) {
+            TimeSalesTrade trade;
+            {
+                std::unique_lock<std::mutex> lock(timeSalesMutex);
+                timeSalesReady.wait(lock, [&] { return !g_state.running.load() || timeSalesSequence >= next; });
+                if (!g_state.running.load()) return;
+                if (timeSalesSequence >= next + MAX_TIME_SALES_ROWS) next = timeSalesSequence - MAX_TIME_SALES_ROWS + 1;
+                if (next > timeSalesSequence) continue;
+                trade = timeSalesRows[(next - 1) % MAX_TIME_SALES_ROWS];
+                if (trade.sequence != next) { ++next; continue; }
+                ++next;
+            }
+            broadcast(timeSalesJson(trade));
+        }
+    }).detach();
+}
+
+std::string buildTimeSalesSnapshot(const std::string& symbol)
+{
+    std::string json = "{\"type\":\"time_sales_snapshot\",\"symbol\":\"" + symbol
+        + "\",\"max_rows\":" + std::to_string(MAX_TIME_SALES_ROWS) + ",\"trades\":[";
+    std::lock_guard<std::mutex> lock(timeSalesMutex);
+    const uint64_t first = timeSalesSequence > MAX_TIME_SALES_ROWS
+        ? timeSalesSequence - MAX_TIME_SALES_ROWS + 1 : 1;
+    bool comma = false;
+    for (uint64_t seq = first; seq <= timeSalesSequence; ++seq) {
+        const auto& trade = timeSalesRows[(seq - 1) % MAX_TIME_SALES_ROWS];
+        if (trade.sequence != seq || trade.symbol != symbol) continue;
+        if (comma) json += ',';
+        comma = true;
+        json += "{\"sequence\":" + std::to_string(trade.sequence)
+            + ",\"time\":" + std::to_string(trade.time)
+            + ",\"volume\":" + volumeNumber(trade.volume)
+            + ",\"price\":" + volumeNumber(trade.price) + "}";
+    }
+    json += "]}";
+    return json;
 }
 
 // ============================================================
@@ -174,6 +235,20 @@ void processTick(const Tick& tick)
     previousBySymbol[tick.symbol] = tick;
     havePreviousBySymbol[tick.symbol] = true;
 
+    if (tick.qty > 0.0) {
+        TimeSalesTrade trade;
+        trade.time = tick.time < 100000000000ULL ? tick.time * 1000ULL : tick.time;
+        trade.price = tick.ltp;
+        trade.volume = side == Side::Buy ? tick.qty : -tick.qty;
+        trade.symbol = tick.symbol;
+        {
+            std::lock_guard<std::mutex> lock(timeSalesMutex);
+            trade.sequence = ++timeSalesSequence;
+            timeSalesRows[(trade.sequence - 1) % MAX_TIME_SALES_ROWS] = std::move(trade);
+        }
+        timeSalesReady.notify_one();
+    }
+
     // ---- Feed Volume Profile Engine (O(1) per tick) ----
     bool isActive = false;
     const double levelTickSize = footprintTickSize(tick.symbol, tick.time, tick.ltp);
@@ -237,6 +312,8 @@ void processTick(const Tick& tick)
         json += volumeNumber(toSend.aggressiveSelling);
         json += ",\"footprint_tick_size\":";
         json += std::to_string(toSend.footprintTickSize);
+        json += ",\"max_footprint_levels\":";
+        json += std::to_string(MAX_FOOTPRINT_LEVELS);
         json += ",\"footprint\":[";
         bool firstLevel = true;
         for (const auto& [priceKey, level] : toSend.footprint) {

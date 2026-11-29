@@ -12,3 +12,5 @@ Side classifyTrade(const Tick& tick, const Tick& previous);
 // Process a single tick: classify, aggregate into flow buckets,
 // broadcast completed buckets, and feed the Volume Profile engine.
 void processTick(const Tick& tick);
+void startTimeSalesPublisher();
+std::string buildTimeSalesSnapshot(const std::string& symbol);

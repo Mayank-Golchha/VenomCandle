@@ -1,2 +1,11 @@
 build/
 build-check/
+node_modules/
+package-lock.json
+dist/
+
+release/
+release-branded/
+artifacts/
+build/
+node_modules/

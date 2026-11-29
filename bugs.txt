@@ -1,5 +1,49 @@
+0. The pine editor from lux algo vela might have license issue,so because of that dont write custom indicators like big trades using pine script which currently i am not doing. just telling example
+
 1. When i am in normal candles all indicators are calculated correctly but when i shift to footprint candles the indicators are
 calculated from first live candle which is wrong ,and we should not display indicators for all historical candles also as we dont
 have footprint data for historical candles
 
 2. The price label is not coming for the sl/tp,it was supposed to show profit/loss of the trade
+
+3. If ticks are classified into agressive buying/selling by using top bid/ask of that same book that classficiation may be wrong so ,
+maybe using prev book top bid/ask should be better for classification .Maybe this might not work.This might not be a bug.
+
+4. Angelone f&o doesnt work correctly and limit depth orders not coming
+
+5. The server running on cloud to fetch live ticks,i think it starts fetching at 9:15 and for that minute it receives less ticks only for that min
+
+
+
+6. Small bug when the app starts first the menu bar is there for some seconds
+
+
+7. Software is currently windows based only
+
+
+
+8. The login screen and broker login is not part of elctron app
+
+
+
+9. The historical ticks processing might not be happening in parallel
+
+
+10. The cloud backend if returns all ticks in sorted order of trade qty then big trades indicator can become fast,not a bug
+
+
+11. The automatic setting of big trades doesnt work historical
+
+
+
+12. When a person logs in the gmail is not stored in database on cloud
+
+13. When i move to new stock maybe footprint/big trades or something may not be fetched of prev stock,i have not confirmed it yet ,just guessing
+
+
+14. Is the big trades indicator processing on backend or frontend
+
+
+15. If the the broker credentials are wrong say on ui ,wrong credentials
+
+16. Store user phone no,last logged in time and some more info

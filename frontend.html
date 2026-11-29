@@ -6,9 +6,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="backend-default-symbol" content="__BACKEND_DEFAULT_SYMBOL__">
   <meta name="backend-broker" content="__BACKEND_BROKER__">
+  <!-- Preload only on the backend-served page. The initial broker form is
+       opened from file:// so it can appear before the engine is ready. -->
+  <script>
+    if (location.protocol !== "file:") {
+      const preload = document.createElement("link");
+      preload.rel = "modulepreload";
+      preload.href = "./app.js";
+      document.head.append(preload);
+    }
+  </script>
   <title>VenomCandle</title>
   
-  <link rel="icon" type="image/png" sizes="32x32" href="/favicon.png?v=2">
+  <link rel="icon" type="image/png" sizes="32x32" href="./images/appImages/venom-candle-32.png">
 
   <style>
     :root {
@@ -130,6 +140,23 @@
     #pine-run-script { background: var(--pine-accent) !important; border-color: var(--pine-accent) !important; }
     #pine-editor-status { width: 100%; min-height: 16px; color: var(--pine-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 
+    #time-sales-panel { --ts-bg:#151619; --ts-surface:rgb(28,29,32); --ts-border:#2a2b30; --ts-text:#d1d4dc; --ts-muted:#868a96; position:fixed; z-index:200; top:0; right:0; width:min(396px,100vw); height:100vh; display:flex; flex-direction:column; overflow:hidden; border:1px solid #303235; border-right:0; border-radius:0; background:var(--ts-bg); color:var(--ts-text); box-shadow:-12px 0 36px #0007; font:12px/1.4 sans-serif; }
+    #time-sales-panel[hidden] { display:none; }
+    .ts-header,.ts-settings,.ts-columns { display:flex; align-items:center; gap:8px; padding:9px 11px; border-bottom:1px solid var(--ts-border); }
+    .ts-header strong { font-size:13px; } .ts-header #time-sales-settings-toggle { margin-left:auto; } .ts-header #time-sales-close { margin-left:0; }
+    #time-sales-panel button,#time-sales-panel input,#time-sales-panel select { border:1px solid #34353b; border-radius:5px; background:var(--ts-surface); color:var(--ts-text); padding:5px 8px; }
+    .ts-settings { flex-wrap:wrap; }
+    .ts-settings[hidden] { display:none; }
+    .ts-settings label { display:flex; align-items:center; gap:5px; color:var(--ts-muted); } .ts-settings input[type=color] { width:34px;height:25px;padding:1px; }
+    .ts-settings input[type=number] { width:75px; }
+    .ts-filter-controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; width:100%; padding-top:7px; border-top:1px solid var(--ts-border); }
+    .ts-filter-controls[hidden] { display:none; }
+    .ts-columns { color:var(--ts-muted); font-weight:600; } .ts-columns span,.ts-row span { flex:1; text-align:right; } .ts-columns span:first-child,.ts-row span:first-child { text-align:left; }
+    #time-sales-viewport { flex:1; min-height:0; overflow:auto; position:relative; scrollbar-color:#45464c var(--ts-bg); }
+    #time-sales-rows { position:relative; } .ts-row { height:27px; display:flex; align-items:center; gap:8px; padding:0 11px; font-variant-numeric:tabular-nums; }
+    .ts-row .ts-buy { color:var(--ts-buy,#65c98b); } .ts-row .ts-sell { color:var(--ts-sell,#f06a73); }
+    #time-sales-status { padding:7px 11px; color:var(--ts-muted); border-top:1px solid var(--ts-border); }
+
     
     /*  */
 
@@ -138,6 +165,8 @@
       position: relative;
       width: 100%;
       height: 100vh;
+      display: flex;
+      flex-direction: column;
       transition: width 0.05s ease;
 
     }
@@ -146,17 +175,67 @@
       width: calc(100% - 396px);
     }
 
+    body.time-sales-open #chart-area {
+      width: calc(100% - 396px);
+    }
+
     @media (max-width: 760px) {
-      body.order-ticket-open #chart-area {
+      body.order-ticket-open #chart-area,
+      body.time-sales-open #chart-area {
         width: 100%;
       }
     }
 
-    #chart {
-      position: absolute;
-      inset: 0;
+    #multichart-tabs {
+      flex: 0 0 34px;
+      display: flex;
+      align-items: stretch;
+      gap: 4px;
       min-width: 0;
+      padding: 3px 8px;
+      overflow-x: auto;
+      border-bottom: 1px solid #142033;
+      background: #080b11;
+    }
+    #chart-area > .vela-widget-topbar {
+      position: relative;
+      inset: auto;
+      flex: 0 0 auto;
+      z-index: 50;
+    }
+    .multichart-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      max-width: 220px;
+      padding: 0 10px;
+      border: 1px solid transparent;
+      border-radius: 5px 5px 0 0;
+      background: transparent;
+      color: #94a3b8;
+      cursor: pointer;
+      font: 12px/1 sans-serif;
+      white-space: nowrap;
+    }
+    .multichart-tab:hover { color: #dbeafe; background: #101722; }
+    .multichart-tab.active { border-color: #0a0a0a; border-bottom-color: #b42332; background: #b42332;; color: #dbeafe; }
+    .multichart-tab-close { color: #64748b; font-size: 14px; }
+    .multichart-add {
+      width: 28px;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background: transparent;
+      color: #93c5fd;
+      cursor: pointer;
+      font-size: 18px;
+    }
+    .multichart-add:hover:not(:disabled) { background: #101722; color: #fff; }
+    .multichart-add:disabled { cursor: default; opacity: .45; }
+    #chart {
+      position: relative;
+      flex: 1 1 auto;
       min-height: 0;
+      min-width: 0;
     }
 
     #big-trades-panel { position:fixed; z-index:110; top:52px; right:12px; width:min(370px,calc(100vw - 24px)); max-height:calc(100vh - 64px); overflow:auto; padding:14px; border:1px solid #28364a; border-radius:8px; background:#090d14; color:#dbeafe; box-shadow:0 16px 48px #000a; font-size:12px; }
@@ -218,10 +297,192 @@
     @media (max-width: 760px) {
       #chart { right: 28px; }
     }
+
+    #google-login,#broker-connect { position:fixed; inset:0; display:grid; place-items:center; padding:24px; background:linear-gradient(#070b1266,#070b1288),url('./images/appImages/appStartupBackground.jpg') center/cover no-repeat; }
+    #google-login { z-index:1001; }
+    #broker-connect { z-index:1000; }
+    #google-login[hidden],#broker-connect[hidden] { display:none; }
+    .google-login-card { width:min(430px,100%); padding:32px; border:1px solid #493642; border-radius:18px; background:rgba(18,19,31,.93); box-shadow:0 24px 80px #0009; text-align:center; }
+    .google-login-card .connect-brand { color:#f04747; font-size:12px; font-weight:800; letter-spacing:.18em; text-transform:uppercase; }
+    .google-login-card h1 { margin:10px 0 8px; font-size:27px; letter-spacing:-.03em; }
+    .google-login-card p { color:#91a4ba; line-height:1.55; font-size:13px; }
+    #google-login-submit { display:flex; align-items:center; justify-content:center; gap:10px; width:100%; min-height:46px; margin-top:22px; border:1px solid #d7dce4; border-radius:9px; background:#fff; color:#1e293b; font:600 14px "Segoe UI",sans-serif; cursor:pointer; }
+    #google-login-submit:disabled { opacity:.65; cursor:wait; }
+    #google-login-status { min-height:20px; margin-top:12px; color:#f6c56b; font-size:12px; }
+    #broker-connect[hidden] { display:none; }
+    .connect-card { width:min(480px,100%); padding:30px; border:1px solid #493642; border-radius:18px; background:rgba(18,19,31,.91); box-shadow:0 24px 80px #0009; }
+    .connect-brand { color:#f04747; font-size:12px; font-weight:800; letter-spacing:.18em; text-transform:uppercase; }
+    .connect-card h1 { margin:9px 0 8px; font-size:27px; letter-spacing:-.03em; }
+    .connect-intro,.connect-note { color:#91a4ba; line-height:1.55; font-size:13px; }
+    .broker-options { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:24px 0 18px; }
+    .broker-option { display:flex; align-items:center; gap:11px; min-height:72px; padding:12px; border:1px solid #51404b; border-radius:12px; background:rgba(27,27,41,.88); color:#dbeafe; cursor:pointer; }
+    .broker-option.active { border-color:#ee5962; box-shadow:inset 0 0 0 1px #ee5962; }
+    .broker-option:focus-visible { outline:2px solid #ff7a78; outline-offset:2px; }
+    .broker-option img { width:34px; height:34px; object-fit:contain; border-radius:7px; background:#fff; }
+    .broker-option span { display:grid; gap:4px; font-size:14px; font-weight:700; }
+    .broker-option small { color:#91a4ba; font-size:10px; font-weight:500; }
+    .connect-fields { display:grid; gap:13px; }
+    .connect-fields label { display:grid; gap:7px; color:#c6d3e3; font-size:12px; }
+    .connect-fields label[hidden] { display:none; }
+    .connect-fields input { width:100%; min-height:42px; padding:10px 12px; border:1px solid #51404b; border-radius:8px; outline:none; background:rgba(13,14,24,.9); color:#eff6ff; font:inherit; }
+    .connect-fields input:focus { border-color:#ee5962; }
+    #broker-connect-submit { width:100%; min-height:44px; margin-top:18px; border:0; border-radius:9px; background:#c83e52; color:white; font-weight:700; cursor:pointer; }
+    #broker-connect-submit:disabled { opacity:.6; cursor:wait; }
+    #broker-connect-status { min-height:20px; margin-top:10px; color:#f6c56b; font-size:12px; }
+    @media (max-width:480px) { .connect-card { padding:22px; } .broker-options { gap:8px; } .broker-option { padding:9px; gap:7px; } }
   </style>
 </head>
 
 <body>
+
+  <section id="google-login" aria-labelledby="google-login-title">
+    <div class="google-login-card">
+      <div class="connect-brand">VenomCandle</div>
+      <h1 id="google-login-title">Sign in to continue</h1>
+      <p>Sign in with Google to access your cloud market data, then connect your broker.</p>
+      <button id="google-login-submit" type="button"><span aria-hidden="true">G</span> Continue with Google</button>
+      <div id="google-login-status" role="status" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <section id="broker-connect" aria-labelledby="broker-connect-title" hidden>
+    <div class="connect-card">
+      <div class="connect-brand">VenomCandle</div>
+      <h1 id="broker-connect-title">Connect to your broker</h1>
+      <p class="connect-intro">Choose a broker and enter its session details to start your market data feed.</p>
+      <div class="broker-options" aria-label="Supported brokers">
+        <div class="broker-option" data-broker-card="FYERS" role="button" tabindex="0" aria-pressed="false"><img src="./images/fyers_icon.jpg" alt=""><span>FYERS<small data-broker-state="FYERS"></small></span></div>
+        <div class="broker-option" data-broker-card="COINBASE" role="button" tabindex="0" aria-pressed="false"><img src="./images/coinbase_icon.png" alt=""><span>Coinbase<small data-broker-state="COINBASE"></small></span></div>
+        <div class="broker-option" data-broker-card="ANGELONE" role="button" tabindex="0" aria-pressed="false"><img src="./images/angelone.png" alt=""><span>Angel One<small data-broker-state="ANGELONE"></small></span></div>
+      </div>
+      <form id="broker-connect-form" class="connect-fields">
+        <label id="fyers-app-id-field">FYERS App ID<input name="appId" autocomplete="username" placeholder="Your app ID" required></label>
+        <label id="fyers-access-token-field">FYERS Access Token<input name="accessToken" type="password" autocomplete="current-password" placeholder="Your access token" required></label>
+        <label id="angelone-api-key-field" hidden>Angel One API Key<input name="apiKey" autocomplete="off" placeholder="Your API key"></label>
+        <label id="angelone-client-id-field" hidden>Angel One Client ID<input name="clientId" autocomplete="username" placeholder="Your client ID"></label>
+        <label id="angelone-access-token-field" hidden>Angel One JWT Access Token<input name="angelAccessToken" type="password" autocomplete="current-password" placeholder="Your JWT access token"></label>
+        <label id="angelone-feed-token-field" hidden>Angel One Feed Token<input name="feedToken" type="password" autocomplete="off" placeholder="Your feed token"></label>
+        <p id="broker-connect-note" class="connect-note"></p>
+        <button id="broker-connect-submit" type="submit">Connect</button>
+        <div id="broker-connect-status" role="status" aria-live="polite"></div>
+      </form>
+    </div>
+  </section>
+
+  <script>
+    (() => {
+      const login = document.getElementById("google-login");
+      const brokerPage = document.getElementById("broker-connect");
+      const button = document.getElementById("google-login-submit");
+      const status = document.getElementById("google-login-status");
+      const continueToBroker = () => { login.hidden = true; brokerPage.hidden = false; };
+      if (!window.venomStartup) {
+        login.hidden = true;
+        brokerPage.hidden = false;
+        return;
+      }
+      window.venomStartup.onFirebaseAuthExpired(() => {
+        login.hidden = false;
+        brokerPage.hidden = true;
+        status.textContent = "Your Google sign-in expired. Please sign in again.";
+        button.disabled = false;
+      });
+      window.venomStartup.getFirebaseAuthState().then(state => {
+        if (state.signedIn) continueToBroker();
+      }).catch(error => { status.textContent = error.message || "Could not check your sign-in."; });
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        status.textContent = "Opening Google sign-in in your browser…";
+        try {
+          await window.venomStartup.signInWithGoogle();
+          status.textContent = "Signed in. Loading broker connection…";
+          continueToBroker();
+        } catch (error) {
+          status.textContent = error.message || "Google sign-in failed. Please try again.";
+          button.disabled = false;
+        }
+      });
+    })();
+  </script>
+
+  <script>
+    (() => {
+      let broker = (document.querySelector('meta[name="backend-broker"]')?.content || "FYERS").toUpperCase();
+      if (!["FYERS", "COINBASE", "ANGELONE"].includes(broker)) broker = "FYERS";
+      const form = document.getElementById("broker-connect-form");
+      const status = document.getElementById("broker-connect-status");
+      const button = document.getElementById("broker-connect-submit");
+      const refreshBrokerForm = () => {
+        for (const name of ["FYERS", "COINBASE", "ANGELONE"]) {
+          const card = document.querySelector(`[data-broker-card="${name}"]`);
+          card.classList.toggle("active", name === broker);
+          card.setAttribute("aria-pressed", String(name === broker));
+          document.querySelector(`[data-broker-state="${name}"]`).textContent = name === broker ? "Selected" : "Click to select";
+        }
+        const requiresFyersCredentials = broker === "FYERS";
+        document.getElementById("fyers-app-id-field").hidden = !requiresFyersCredentials;
+        document.getElementById("fyers-access-token-field").hidden = !requiresFyersCredentials;
+        document.querySelector('[name="appId"]').required = requiresFyersCredentials;
+        document.querySelector('[name="accessToken"]').required = requiresFyersCredentials;
+        const requiresAngelOneCredentials = broker === "ANGELONE";
+        for (const [id, name] of [["angelone-api-key-field", "apiKey"], ["angelone-client-id-field", "clientId"], ["angelone-access-token-field", "angelAccessToken"], ["angelone-feed-token-field", "feedToken"]]) {
+          document.getElementById(id).hidden = !requiresAngelOneCredentials;
+          form.elements[name].required = requiresAngelOneCredentials;
+        }
+        document.getElementById("broker-connect-note").textContent = requiresFyersCredentials
+          ? "Credentials are sent to the local trading engine and kept in memory for this run."
+          : requiresAngelOneCredentials
+            ? "Enter the API key, client ID, JWT access token, and feed token from your Angel One session. They stay in memory for this run."
+            : "Coinbase connects without credentials.";
+      };
+      for (const card of document.querySelectorAll("[data-broker-card]")) {
+        const select = () => { broker = card.dataset.brokerCard; status.textContent = ""; refreshBrokerForm(); };
+        card.addEventListener("click", select);
+        card.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); select(); } });
+      }
+      refreshBrokerForm();
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        button.disabled = true;
+        status.textContent = "Connecting…";
+        const body = { broker };
+        const requiresFyersCredentials = broker === "FYERS";
+        if (requiresFyersCredentials) {
+          body.appId = form.elements.appId.value.trim();
+          body.accessToken = form.elements.accessToken.value.trim();
+        } else if (broker === "ANGELONE") {
+          body.apiKey = form.elements.apiKey.value.trim();
+          body.clientId = form.elements.clientId.value.trim();
+          body.accessToken = form.elements.angelAccessToken.value.trim();
+          body.feedToken = form.elements.feedToken.value.trim();
+        }
+        try {
+          let result;
+          if (window.venomStartup) {
+            result = await window.venomStartup.connectBroker(body);
+            if (!result.ok) throw new Error(result.error || "Could not connect.");
+            status.textContent = "Connected. Opening workspace…";
+            window.venomStartup.openTradingWindow();
+            return;
+          }
+          const response = await fetch("/api/connect", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+          result = await response.json();
+          if (!response.ok || !result.ok) throw new Error(result.error || "Could not connect.");
+          document.querySelector('meta[name="backend-broker"]').content = result.broker;
+          document.querySelector('meta[name="backend-default-symbol"]').content = result.defaultSymbol;
+          document.getElementById("broker-connect").hidden = true;
+          document.dispatchEvent(new Event("broker:connected"));
+          const app = document.createElement("script");
+          app.type = "module";
+          app.src = "/app.js";
+          document.body.append(app);
+        } catch (error) {
+          status.textContent = error.message || "Could not connect to the local trading engine.";
+          button.disabled = false;
+        }
+      });
+    })();
+  </script>
 
   <section id="big-trades-panel" aria-label="Big Trades settings" hidden>
     <h3>Big Trades</h3>
@@ -300,12 +561,30 @@
     </div>
   </section>
 
+  <section id="time-sales-panel" aria-label="Time and Sales" hidden>
+    <div class="ts-header"><strong>Time &amp; Sales</strong><button id="time-sales-settings-toggle" type="button" aria-label="Time and Sales settings" aria-expanded="false">⚙</button><button id="time-sales-close" type="button">Close</button></div>
+    <div id="time-sales-settings" class="ts-settings" hidden>
+      <label>Buy <input id="time-sales-buy-color" type="color" value="#22c55e"></label>
+      <label>Sell <input id="time-sales-sell-color" type="color" value="#ef4444"></label>
+      <label>Background <input id="time-sales-bg-color" type="color" value="#151619"></label>
+      <div class="ts-filter-controls">
+        <label>Filter <select id="time-sales-filter-mode"><option value="all">All trades</option><option value="threshold">Volume threshold</option><option value="percentile">Percentile</option></select></label>
+        <label id="time-sales-threshold-control" hidden>Abs. volume &gt; <input id="time-sales-threshold" type="number" min="0" step="any"></label>
+        <label id="time-sales-percentile-control" hidden>Greater than <input id="time-sales-percentile" type="number" min="50" max="99.9" step="0.1">th percentile</label>
+      </div>
+    </div>
+    <div class="ts-columns"><span>Time</span><span>Volume</span><span>Price</span></div>
+    <div id="time-sales-viewport"><div id="time-sales-rows"></div></div>
+    <div id="time-sales-status" role="status">Waiting for completed trades…</div>
+  </section>
+
   <div id="chart-area">
+    <div id="multichart-tabs" role="tablist" aria-label="Chart tabs">
+      <button id="multichart-add" class="multichart-add" type="button" aria-label="Add chart" title="Add chart">+</button>
+    </div>
     <div id="chart"></div>
   </div>
 
-  <!-- Vela is imported inside app.js as an ESM module -->
-  <script type="module" src="app.js"></script>
 </body>
 
 </html>

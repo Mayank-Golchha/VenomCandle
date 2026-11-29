@@ -1,0 +1,52 @@
+TO BE DONE IN FUTURE NOT NOW
+
+Ideas
+1. Ai tutor that teaches trading it goes 1-2 months back than starts replaying charts/orderflow indicators,draws drawing and takes trades and explain logic
+
+2. A backetesting engine with ai to whom user asks like is it good to buy green energy stocks in jan in india before budget and sell on news of budget
+and ai fetches all data and backtests it.
+
+3. Recommendation : 
+Use WebGL or HTML5 Canvas (Never DOM Elements): Never render TPO letters as HTML <div> or <span> tags, which will choke Chromium at a few thousand nodes. Render directly onto an <canvas> using WebGL (or a 2D canvas with offscreen caching).
+
+
+4.
+Add Indicators like footprint but combined footprint using all nifty options strike chart
+
+5.
+A options table that shows all strikes,and a ui feature that draws gex heatmap or oi profile directly on that table
+
+
+Indicators to add
+1. Order Flow & Depth of Market (DOM) Drawing Tools
+
+These tools require live, unfiltered tick data and Level 2/3 order book feeds to track resting liquidity and aggressive market orders.
+• Anchored Delta & Bid/Ask Profile Boxes: Unlike standard volume profiles, this tool lets you drag a box over any candle cluster to split the horizontal volume into exact aggressive buyers (Ask) versus aggressive sellers (Bid) at every individual price tick.
+• Liquidity & Spoofing Zone Trackers (Bookmap / Jigsaw): Interactive rectangles placed on a heatmap that track resting limit orders in real time. They highlight iceberg orders (hidden large orders reloading at one price) and alert you if a massive order is pulled right before price touches it.
+• Stacked Imbalance & Absorption Callouts (ATAS / Sierra Chart): Drawing overlays that isolate consecutive diagonal bid/ask imbalances (e.g., 300% more buyers than sellers across 4 straight price ticks) inside footprint bars to mark institutional entry points.
+• Anchored Cumulative Delta Curves: You click a specific swing high or low, and the tool plots a sub-chart or overlay line tracking the net difference between market buys and market sells from that exact millisecond forward.
+
+2. True Market Profile (TPO) & Auction Tools
+
+While TradingView offers basic Volume Profile on paid tiers, true Time Price Opportunity (TPO) drawing tools are staples of institutional futures software.
+• Lettered TPO / Market Profile Drawing Boxes: Lets you highlight any custom session or multi-day bracket to generate classic Steidlmayer lettered profiles (A, B, C, D periods). It automatically flags Single Prints, Poor Highs/Lows, and Initial Balance (IB) extensions.
+• Multi-Session Composite & Merge/Split Tools: Allows you to draw two separate profiles and click a button to merge them into a single composite distribution—or split a single day's profile into morning and afternoon sessions—to see how value migrated.
+• Naked POC (Point of Control) & Virgin Value Area Rays: Specialized ray lines that automatically extend forward from historical profiles until price touches them, terminating the line the exact tick the liquidity is filled.
+
+3. Live Execution & Algorithmic Chart-Drawing Tools
+
+Free TradingView restricts direct, high-speed bracket order manipulation on the chart, whereas professional platforms turn drawing objects into live trading algorithms.
+• Draggable OCO & Scaling Order Lines: Horizontal lines linked directly to an exchange routing engine (like Rithmic or CQG). Drawing a trendline can automatically act as a trailing stop, exiting your position the exact second price crosses your angled line.
+• Volume-Triggered Alert & Execution Zones: You draw a rectangle over a price zone and program it to fire a market or limit order only if a specific volume threshold (e.g., 500 contracts traded within 2 seconds) occurs inside your drawn box.
+
+4. Institutional Options & Volatility Surface Tools
+
+Found on platforms like Bloomberg Terminal, Thinkorswim, and VolCube, these tools plot derivatives math directly onto price action.
+• Expected Move & Implied Volatility (IV) Cones: Drawn from the current candle forward, these cones calculate standard deviation price ranges based on live options chain pricing rather than historical price movement.
+• Gamma Exposure (GEX) & Open Interest (OI) Levels: Drawing overlays that map dealer hedging walls (Call Walls and Put Walls) directly onto the underlying stock or index chart, showing where market makers are forced to buy or sell to stay delta-neutral.
+
+5. Advanced Harmonics & Hurst Cycle Engines
+
+Found on specialized software like MotiveWave and Optuma, these go far beyond manual Fibonacci lines.
+• Automated Elliott Wave & Degree Scanners: Clicking two points on a chart triggers an algorithm that maps out all valid primary, intermediate, and minor wave counts according to strict Neely/Prechter rules, invalidating counts automatically if price breaches key thresholds.
+• Hurst Cycle Phasing & Centred Moving Average Envelopes: Tools that isolate dominant market wavelengths and project curved price envelopes forward into empty chart space to pinpoint exact time windows for cyclical tops and bottoms.

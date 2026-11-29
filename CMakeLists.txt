@@ -1,6 +1,15 @@
 cmake_minimum_required(VERSION 3.15)
 project(TradingEngine LANGUAGES CXX)
 
+if(WIN32)
+    enable_language(RC)
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/app_icon.rc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/app_icon.rc"
+        @ONLY
+    )
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -8,19 +17,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(BROKER_CONFIG_HEADER "${CMAKE_SOURCE_DIR}/include/config.h")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BROKER_CONFIG_HEADER}")
 file(READ "${BROKER_CONFIG_HEADER}" BROKER_CONFIG_CONTENT)
-if(BROKER_CONFIG_CONTENT MATCHES "(^|\n)[ \t]*#define[ \t]+TRADING_BROKER_NAME[ \t]+\"(FYERS|COINBASE)\"")
+if(BROKER_CONFIG_CONTENT MATCHES "(^|\n)[ \t]*#define[ \t]+TRADING_BROKER_NAME[ \t]+\"(FYERS|COINBASE|ANGELONE)\"")
     set(TRADING_BROKER "${CMAKE_MATCH_2}")
 else()
-    message(FATAL_ERROR "Set TRADING_BROKER_NAME to FYERS or COINBASE in include/config.h")
+    message(FATAL_ERROR "Set TRADING_BROKER_NAME to FYERS, COINBASE, or ANGELONE in include/config.h")
 endif()
 string(TOUPPER "${TRADING_BROKER}" TRADING_BROKER)
-if(NOT TRADING_BROKER STREQUAL "FYERS" AND NOT TRADING_BROKER STREQUAL "COINBASE")
-    message(FATAL_ERROR "TRADING_BROKER_NAME in include/config.h must be FYERS or COINBASE")
+if(NOT TRADING_BROKER STREQUAL "FYERS" AND NOT TRADING_BROKER STREQUAL "COINBASE" AND NOT TRADING_BROKER STREQUAL "ANGELONE")
+    message(FATAL_ERROR "TRADING_BROKER_NAME in include/config.h must be FYERS, COINBASE, or ANGELONE")
 endif()
-message(STATUS "Selected broker from include/config.h: ${TRADING_BROKER}")
+message(STATUS "Default broker from include/config.h: ${TRADING_BROKER}; both adapters will be available")
 
 # Generate the schema used by the selected provider.
 find_package(Protobuf REQUIRED)
+find_package(CURL REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PROTOBUF REQUIRED IMPORTED_TARGET protobuf)
 pkg_check_modules(LIBWEBSOCKETS REQUIRED libwebsockets)
@@ -31,12 +41,8 @@ set_target_properties(PkgConfig::PROTOBUF PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES ""
     INTERFACE_SYSTEM_INCLUDE_DIRECTORIES ""
 )
-if(TRADING_BROKER STREQUAL "FYERS")
-    add_subdirectory(fyers-c-sdk)
-    protobuf_generate_cpp(TBT_PROTO_SRCS TBT_PROTO_HDRS proto/broker_schemas/fyers/msg.proto)
-else()
-    protobuf_generate_cpp(TBT_PROTO_SRCS TBT_PROTO_HDRS proto/broker_schemas/coinbase/coinbase_market_data.proto)
-endif()
+add_subdirectory(fyers-c-sdk)
+protobuf_generate_cpp(TBT_PROTO_SRCS TBT_PROTO_HDRS proto/broker_schemas/fyers/msg.proto)
 
 # ---- Sources ----
 set(SOURCES
@@ -46,28 +52,32 @@ set(SOURCES
     src/broker/market_data.cpp
     src/broker/options_chain.cpp
     src/tick_processor.cpp
+    src/historical_tick_fetcher.cpp
     src/volume_profile.cpp
     ${TBT_PROTO_SRCS}
     src/server.cpp
 )
 
-if(TRADING_BROKER STREQUAL "FYERS")
-    list(APPEND SOURCES
-        src/broker_adapters/fyers/data_historical.cpp
-        src/broker_adapters/fyers/data_live.cpp
-        src/broker_adapters/fyers/limit_order.cpp
-        src/broker_adapters/fyers/provider.cpp
-        src/broker_adapters/fyers/options_chain.cpp
-    )
-else()
-    list(APPEND SOURCES
-        src/broker_adapters/coinbase/data_historical.cpp
-        src/broker_adapters/coinbase/data_live.cpp
-        src/broker_adapters/coinbase/limit_order.cpp
-    )
-endif()
+list(APPEND SOURCES
+    src/broker_adapters/fyers/data_historical.cpp
+    src/broker_adapters/fyers/data_live.cpp
+    src/broker_adapters/fyers/limit_order.cpp
+    src/broker_adapters/fyers/provider.cpp
+    src/broker_adapters/fyers/options_chain.cpp
+    src/broker_adapters/coinbase/data_historical.cpp
+    src/broker_adapters/coinbase/data_live.cpp
+    src/broker_adapters/coinbase/limit_order.cpp
+    src/broker_adapters/angelone/data_historical.cpp
+    src/broker_adapters/angelone/data_live.cpp
+    src/broker_adapters/angelone/options_chain.cpp
+    src/broker_adapters/angelone/provider.cpp
+    src/broker_adapters/angelone/symbol_map.cpp
+)
 
 add_executable(TradingEngine ${SOURCES})
+if(WIN32)
+    target_sources(TradingEngine PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/app_icon.rc")
+endif()
 
 # ---- Include directories ----
 target_include_directories(TradingEngine PRIVATE
@@ -85,20 +95,15 @@ target_compile_options(TradingEngine PRIVATE
     ${LIBWEBSOCKETS_CFLAGS_OTHER}
 )
 
-if(TRADING_BROKER STREQUAL "COINBASE")
-    target_compile_definitions(TradingEngine PRIVATE TRADING_BROKER_COINBASE=1)
-endif()
-
 # ---- Link libraries ----
 target_link_libraries(TradingEngine PRIVATE
     ws2_32
     winhttp
     PkgConfig::PROTOBUF
     ${LIBWEBSOCKETS_LIBRARIES}
+    CURL::libcurl
 )
-if(TRADING_BROKER STREQUAL "FYERS")
-    target_link_libraries(TradingEngine PRIVATE fyers-api-c)
-endif()
+target_link_libraries(TradingEngine PRIVATE fyers-api-c)
 
 # ---- Optimizations for Release ----
 if(MSVC)
@@ -113,10 +118,36 @@ if(MSVC)
     )
 endif()
 
-if(TRADING_BROKER STREQUAL "FYERS")
-    add_custom_command(TARGET TradingEngine POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "$<TARGET_FILE:fyers-api-c>" "$<TARGET_FILE_DIR:TradingEngine>"
-        COMMENT "Copying Fyers SDK runtime dependency"
+add_custom_command(TARGET TradingEngine POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:fyers-api-c>" "$<TARGET_FILE_DIR:TradingEngine>"
+    COMMENT "Copying Fyers SDK runtime dependency"
+)
+
+# Install the runnable application and its web interface beside the executable.
+install(TARGETS TradingEngine RUNTIME DESTINATION .)
+install(FILES
+    app.js
+    candlestyles.js
+    favicon.png
+    favicon2.png
+    frontend.html
+    indicator.js
+    vela.global.js
+    DESTINATION .
+)
+install(DIRECTORY images/ DESTINATION images)
+
+if(WIN32)
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CreateDesktopShortcut.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/CreateDesktopShortcut.cmake"
+        @ONLY
     )
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CreateDesktopShortcut.ps1.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/CreateDesktopShortcut.ps1"
+        @ONLY
+    )
+    install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/CreateDesktopShortcut.cmake")
 endif()

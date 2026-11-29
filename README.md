@@ -107,9 +107,9 @@ pacman -S mingw-w64-x86_64-libwebsockets
 pacman -S mingw-w64-x86_64-pkg-config
 ```
 
-**Step 1 — Select your broker**
+**Step 1 — Choose a broker when the app opens**
 
-Open `include/config.h` and set one line:
+The web connection screen lets you choose FYERS or Coinbase at runtime. `TRADING_BROKER_NAME` in `include/config.h` only controls which broker is preselected:
 
 ```cpp
 // Indian markets (NSE, BSE, MCX):
@@ -119,35 +119,23 @@ Open `include/config.h` and set one line:
 #define TRADING_BROKER_NAME "COINBASE"
 ```
 
-**Step 2 — Set credentials (Fyers only)**
+**Step 2 — Enter credentials (FYERS only)**
 
-Open `include/broker_adapters/fyers/config.h` and fill in your Fyers app ID and access token:
+Enter your FYERS app ID and access token in the connection screen. They are held in memory for the current engine run. Coinbase public market data needs no credentials.
 
-```cpp
-inline std::string fyersAppId()       { return "YOUR_APP_ID-100"; }
-inline std::string fyersAccessToken() { return "YOUR_ACCESS_TOKEN"; }
-```
-
-For Coinbase, no credentials are required for public market data.
-
-**Step 3 — Configure**
+**Step 3 — Configure and build**
 
 From the MSYS2 MinGW64 shell, at the project root:
 
 ```bash
 mkdir build && cd build
 cmake -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release ..
-```
-
-CMake reads `TRADING_BROKER_NAME` from `config.h` automatically and includes only the relevant adapter sources and protobuf schema. No extra CMake variables are needed.
-
-**Step 4 — Build**
-
-```bash
 cmake --build . --config Release
 ```
 
-**Step 5 — Run**
+The build includes both broker adapters; you can choose either one from the web connection screen without rebuilding.
+
+**Step 4 — Run**
 
 ```bash
 ./TradingEngine.exe

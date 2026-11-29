@@ -1,0 +1,14 @@
+set(_venomcandle_install_prefix "${CMAKE_INSTALL_PREFIX}")
+set(_venomcandle_powershell "@CMAKE_CURRENT_BINARY_DIR@/CreateDesktopShortcut.ps1")
+
+execute_process(
+    COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File
+        "${_venomcandle_powershell}"
+        "${_venomcandle_install_prefix}/TradingEngine.exe"
+        "${_venomcandle_install_prefix}"
+        "VenomCandle"
+    RESULT_VARIABLE _venomcandle_shortcut_result
+)
+if(NOT _venomcandle_shortcut_result EQUAL 0)
+    message(WARNING "Could not create the VenomCandle desktop shortcut.")
+endif()

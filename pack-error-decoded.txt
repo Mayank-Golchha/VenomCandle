@@ -1,0 +1,29 @@
+
+> venomcandle@1.0.0 pack
+> electron-builder --dir
+
+  ??? electron-builder  version=25.1.8 os=10.0.26200
+  ??? loaded configuration  file=package.json ("build" field)
+  ??? author is missed in the package.json  appPackageFile=E:\VenomCandle\package.json
+  ??? skipped dependencies rebuild  reason=npmRebuild is set to false
+  ??? packaging       platform=win32 arch=x64 electron=33.4.11 appOutDir=dist\win-unpacked
+  ??? remove E:\VenomCandle\dist\win-unpacked\resources\app.asar: The process cannot access the file because it is being used by another process.
+github.com/develar/go-fs-util.EnsureEmptyDir
+	/Users/runner/go/pkg/mod/github.com/develar/go-fs-util@v0.0.0-20190620175131-69a2d4542206/fs.go:98
+github.com/develar/app-builder/pkg/electron.UnpackElectron.func1.1
+	/Users/runner/work/app-builder/app-builder/pkg/electron/electronUnpack.go:38
+github.com/develar/app-builder/pkg/util.MapAsyncConcurrency.func2
+	/Users/runner/work/app-builder/app-builder/pkg/util/async.go:68
+runtime.goexit
+	/Users/runner/hostedtoolcache/go/1.21.13/arm64/src/runtime/asm_amd64.s:1650  
+  ??? E:\VenomCandle\node_modules\app-builder-bin\win\x64\app-builder.exe process failed ERR_ELECTRON_BUILDER_CANNOT_EXECUTE
+Exit code:
+1  failedTask=build stackTrace=Error: E:\VenomCandle\node_modules\app-builder-bin\win\x64\app-builder.exe process failed ERR_ELECTRON_BUILDER_CANNOT_EXECUTE
+Exit code:
+1
+    at ChildProcess.<anonymous> (E:\VenomCandle\node_modules\builder-util\src\util.ts:255:14)
+    at Object.onceWrapper (node:events:633:26)
+    at ChildProcess.emit (node:events:518:28)
+    at ChildProcess.cp.emit (E:\VenomCandle\node_modules\cross-spawn\lib\enoent.js:34:29)
+    at maybeClose (node:internal/child_process:1101:16)
+    at Process.ChildProcess._handle.onexit (node:internal/child_process:304:5)

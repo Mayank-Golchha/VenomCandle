@@ -1,0 +1,132 @@
+data saving is from 4/11/26
+
+to upload
+gcloud compute scp "D:\Project\CloudComputing\IT_Workshop_Assignments\StockScanner\cloud\main.py" tick-collector:/tmp/main.py --zone=asia-south1-a
+
+
+
+gcloud compute ssh tick-collector --zone=asia-south1-a
+sudo cp /tmp/main.py /opt/tickapi/main.py to copy
+
+sudo /opt/tickapi/venv/bin/python -m py_compile /opt/tickapi/main.py && echo "syntax OK"
+sudo systemctl restart tickapi
+sudo systemctl status tickapi --no-pager
+sudo journalctl -u tickapi -n 20 --no-pager
+
+
+
+
+config sudo nano /etc/systemd/system/tickapi.service
+[Unit]
+Description=Tick Data REST API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=tickapi
+Group=tickapi
+SupplementaryGroups=tickdata
+WorkingDirectory=/opt/tickapi
+EnvironmentFile=/etc/tickapi.env
+ExecStart=/opt/tickapi/venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/data/tick_data_angel
+ReadWritePaths=/var/lib/tickapi
+
+[Install]
+WantedBy=multi-user.target
+
+
+
+
+
+
+
+
+You can fetch stock tick data from my REST API. Follow these instructions exactly.
+
+BASE URL: https://api.yourdomain.com or http://ip
+
+AUTHENTICATION (required on every request except /healthz)
+Add this HTTP header to every request:
+    Authorization: Bearer <TOKEN>
+Replace <TOKEN> with the Firebase ID token I give you in the "Bearer token" field. 
+Do not put the token in the URL. Include the word "Bearer" followed by one space and then the token.
+The token expires after 1 hour. If you get a 401 error, ask me for a fresh token.
+
+SYMBOLS
+Symbols look like NSE:SBIN (exchange:name). Use /symbols to see valid names.
+
+ENDPOINTS
+
+1) GET /healthz
+   Checks the server is up. No token needed.
+
+2) GET /me
+   Returns my account info: email, paid_until, daily_limit, calls_used_today, calls_remaining_today.
+
+3) GET /symbols
+   Returns a JSON list of available symbols.
+
+4) GET /ticks/{symbol}   (data for ONE day, JSON)
+   Query parameters:
+     date       required, format YYYY-MM-DD
+     from_time  optional, format HH:MM:SS, default 00:00:00
+     to_time    optional, format HH:MM:SS, default 23:59:59
+     limit      optional, 1 to 50000, default 50000 (rows per page)
+     cursor     optional, used only to get the next page
+   Examples:
+     /ticks/NSE:SBIN-EQ?date=2026-11-04
+     /ticks/NSE:SBIN-EQ?date=2026-11-04&from_time=09:15:00&to_time=10:00:00
+   Response JSON:
+     {"symbol","date","columns":[...],"rows":[[...],...],"count","next_cursor"}
+   Row column order: time, ltp, top_bid, top_ask, ask_vol, bid_vol, type, trade_qty, recv_ts
+
+   PAGINATION: if "next_cursor" is not null, there is more data. Call the same URL again 
+   with the same date, from_time, to_time and limit, and add cursor=<next_cursor>. 
+   Repeat until next_cursor is null, then combine all rows. Never change the other 
+   parameters between pages.
+
+5) GET /history/{symbol}   (many days, raw CSV file)
+   Query parameters (both optional, format YYYY-MM-DD, both days inclusive):
+     from_date
+     to_date
+   Examples:
+     /history/NSE:SBIN-EQ                                          -> the whole history
+     /history/NSE:SBIN-EQ?from_date=2026-10-01&to_date=2026-10-31  -> one date range
+     /history/NSE:SBIN-EQ?from_date=2026-11-01                     -> from that date to latest
+   The response is a CSV file (not JSON), with the header:
+     time,ltp,top_bid,top_ask,ask_vol,bid_vol,type,trade_qty,recv_ts
+   Save it to a file or parse it as CSV. The file can be large, so stream it to disk.
+
+WHICH ENDPOINT TO USE
+- One day, or part of a day  -> /ticks/{symbol} with date and from_time/to_time
+- Several days or all history -> /history/{symbol} with from_date/to_date
+- Do not loop /ticks over many days; use /history instead, it is 1 call.
+- Do not call /symbols or /me repeatedly, every call counts against my daily limit.
+
+LIMITS AND ERRORS
+- Every request except /healthz counts as 1 call against my daily limit.
+- Max 30 requests per minute. 
+- 401 = token missing, invalid or expired -> ask me for a new token
+- 402 = subscription expired
+- 404 = unknown symbol -> check /symbols
+- 422 = bad parameter (wrong date format, from_time after to_time, bad cursor)
+- 429 = daily or per-minute limit reached -> wait, do not retry in a loop
+
+RULES
+- Always URL-quote the full URL when using curl, because & is special in the shell.
+- Times are in IST (India Standard Time).
+- Check "count" and "next_cursor" in every /ticks response before saying you have all the data.
+
+Example curl:
+  curl -H "Authorization: Bearer <TOKEN>" \
+    "https://api.yourdomain.com/ticks/NSE:SBIN-EQ?date=2026-11-04&from_time=09:15:00&to_time=09:20:00"
+
+AND A SYMBOL MIGHT LOOK LIKE NSE:SYMBOL-EQ or any other exchange also like bse/mcx (both not supported but i would support in)

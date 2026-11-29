@@ -1,0 +1,53 @@
+{
+  "name": "venomcandle",
+  "version": "1.0.0",
+  "description": "VenomCandle — Electron shell for the C++ TradingEngine backend",
+  "main": "electron/main.js",
+  "scripts": {
+    "start":     "electron electron/main.js",
+    "start:dev": "electron electron/main.js --inspect",
+    "pack":      "electron-builder --dir",
+    "dist":      "electron-builder --win nsis"
+  },
+  "devDependencies": {
+    "electron":         "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId":       "com.venomcandle.tradingengine",
+    "npmRebuild":  false,
+    "productName": "VenomCandle",
+
+    "asar": false,
+
+    "directories": {
+      "output": "dist"
+    },
+
+    "files": [
+      "electron/**/*",
+      "package.json"
+    ],
+
+    "extraResources": [
+      { "from": "build/TradingEngine.exe",  "to": "backend/TradingEngine.exe"  },
+      { "from": "build/libfyers-api-c.dll", "to": "backend/libfyers-api-c.dll" },
+      { "from": "frontend.html",            "to": "frontend/frontend.html"      },
+      { "from": "app.js",                   "to": "frontend/app.js"             },
+      { "from": "candlestyles.js",          "to": "frontend/candlestyles.js"    },
+      { "from": "vela.global.js",           "to": "frontend/vela.global.js"     },
+      { "from": "indicator.js",             "to": "frontend/indicator.js"       },
+      { "from": "favicon.png",              "to": "frontend/favicon.png"        },
+      { "from": "favicon2.png",             "to": "frontend/favicon2.png"       },
+      { "from": "images",                   "to": "frontend/images"             },
+      { "from": "assets/appStartupSound.mp3", "to": "frontend/assets/appStartupSound.mp3" }
+    ],
+
+    "win": {
+      "target": [
+        { "target": "dir", "arch": ["x64"] }
+      ],
+      "signAndEditExecutable": false
+    }
+  }
+}

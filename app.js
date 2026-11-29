@@ -48,11 +48,31 @@ const FYERS_INDEX_SYMBOLS = [
 function symbolKey(value) {
   let symbol = String(value || "").trim().toUpperCase();
   if (!symbol) return "";
-  if (symbol.startsWith("FYERS:") || symbol.startsWith("COINBASE:")) symbol = symbol.slice(symbol.indexOf(":") + 1);
-  if (CONFIG.broker === "FYERS" && !symbol.includes(":")) symbol = "NSE:" + symbol;
+  if (symbol.startsWith("FYERS:") || symbol.startsWith("COINBASE:") || symbol.startsWith("ANGELONE:")) symbol = symbol.slice(symbol.indexOf(":") + 1);
+  if ((CONFIG.broker === "FYERS" || CONFIG.broker === "ANGELONE") && !symbol.includes(":")) symbol = "NSE:" + symbol;
   return symbol;
 }
 const providerPrefix = CONFIG.broker.toLowerCase() + ":";
+// Keep each broker's charts separate so stock symbols from FYERS never become
+// the active tabs when the user connects Coinbase (or vice versa).
+const MULTICHART_STORAGE_KEY = `tradingengine.multichart.v1.${CONFIG.broker.toUpperCase()}`;
+const MAX_MULTICHART_SLOTS = 4;
+let multichartSlots = [];
+let activeMultichartSlotId = "";
+const optionsStateBySymbol = new Map();
+try {
+  const saved = JSON.parse(localStorage.getItem(MULTICHART_STORAGE_KEY) || "null");
+  if (Array.isArray(saved?.slots)) {
+    multichartSlots = saved.slots.slice(0, MAX_MULTICHART_SLOTS).map((slot, index) => ({
+      id: String(slot.id || `chart-${index + 1}`),
+      symbol: symbolKey(slot.symbol)
+    })).filter(slot => slot.symbol);
+    activeMultichartSlotId = String(saved.activeId || "");
+  }
+} catch { }
+if (!multichartSlots.length) multichartSlots = [{ id: "chart-1", symbol: symbolKey(CONFIG.symbol) }];
+if (!multichartSlots.some(slot => slot.id === activeMultichartSlotId)) activeMultichartSlotId = multichartSlots[0].id;
+CONFIG.symbol = multichartSlots.find(slot => slot.id === activeMultichartSlotId)?.symbol || CONFIG.symbol;
 
 // ── DOM refs ──────────────────────────────────────────────────────────
 let nseCompanyCatalogPromise;
@@ -79,12 +99,12 @@ function loadNseCompanyCatalog() {
       const description = fields[nameColumn]?.trim();
       return ticker && description ? [{ ticker: ticker + "-EQ", description, prefix: "NSE", type: "stock" }] : [];
     });
-    return CONFIG.broker === "FYERS" ? [...FYERS_INDEX_SYMBOLS, ...companies] : companies;
+    return CONFIG.broker === "FYERS" || CONFIG.broker === "ANGELONE" ? [...FYERS_INDEX_SYMBOLS, ...companies] : companies;
   }).catch(error => {
     nseCompanyCatalogPromise = null;
     // Keep common index symbols searchable even when the NSE equity catalog is
     // temporarily unavailable.
-    if (CONFIG.broker === "FYERS") return [...FYERS_INDEX_SYMBOLS];
+    if (CONFIG.broker === "FYERS" || CONFIG.broker === "ANGELONE") return [...FYERS_INDEX_SYMBOLS];
     throw error;
   });
   return nseCompanyCatalogPromise;
@@ -233,16 +253,49 @@ function queueChartCacheWrite() {
   cacheWriteTimers.set(symbol, timer);
 }
 
+// Vela intentionally keeps drawings when setMarket() changes symbols. Keep a
+// separate drawing document for each symbol so a profile from one instrument
+// is hidden on another and restored when its symbol is selected again.
+const drawingDocumentsBySymbol = new Map();
+let drawingsActiveSymbol = CONFIG.symbol;
+
+function saveDrawingsForSymbol(symbol) {
+  if (!symbol || !workspace.chart.drawings) return;
+  try {
+    drawingDocumentsBySymbol.set(symbol, workspace.chart.drawings.toJSON());
+  } catch (error) {
+    console.warn("Could not save drawings for", symbol, error);
+  }
+}
+
+function restoreDrawingsForSymbol(symbol) {
+  if (!symbol || !workspace.chart.drawings) return;
+  const document = drawingDocumentsBySymbol.get(symbol) || { version: 1, drawings: [] };
+  try {
+    workspace.chart.drawings.fromJSON(document);
+    drawingsActiveSymbol = symbol;
+  } catch (error) {
+    console.warn("Could not restore drawings for", symbol, error);
+  }
+}
+
 async function switchChartSymbol(symbol, velaAlreadyChanged = false) {
   symbol = symbolKey(symbol);
   if (!symbol || symbol === CONFIG.symbol) return;
+  saveDrawingsForSymbol(drawingsActiveSymbol);
   cacheActiveChart();
   const switchId = ++chartRequestId;
+  saveBigTradeState(CONFIG.symbol);
+  saveBackendVolumeProfileState(CONFIG.symbol);
   CONFIG.symbol = symbol;
-  
-  publishOptionsWalls({ callWall: 0, putWall: 0 });
-  publishGexHeatmap({ spot: 0, gexLevels: [] });
-  publishOiProfile({ spot: 0, gexLevels: [] });   // add
+  activateBigTradeState(symbol);
+  historicalTickDataReady = historicalTickDataReadySymbols.has(symbol);
+  notifyBigTrades();
+
+  const optionsState = optionsStateBySymbol.get(symbol);
+  publishOptionsWalls(optionsState || { callWall: 0, putWall: 0 });
+  publishGexHeatmap(optionsState || { spot: 0, gexLevels: [] });
+  publishOiProfile(optionsState || { spot: 0, oiLevels: [] });
 
 
   workspace.chart.renderer?.renderer?.scheduler?.invalidate?.(4);
@@ -252,8 +305,7 @@ async function switchChartSymbol(symbol, velaAlreadyChanged = false) {
   currentCandle = null;
   liveFootprints = new Map();
   footprintCandlesByTime = new Map();
-  backendVpLevels.clear();
-  publishBackendVolumeProfile({ levels: [], poc: 0, vah: 0, val: 0, step: 0.01 });
+  restoreBackendVolumeProfileState(symbol);
   window.lastFyersTbt = null;
   clearOrderBook();
   if (cached) {
@@ -275,8 +327,12 @@ async function switchChartSymbol(symbol, velaAlreadyChanged = false) {
   // flow messages. Passing inline `data` makes Vela synthesize random offline
   // ticks and candles, even when the backend WebSocket is disconnected.
   if (!velaAlreadyChanged) await workspace.chart.setMarket({ symbol: providerPrefix + symbol, timeframe: CONFIG.timeframe });
+  if (switchId !== chartRequestId) return;
+  restoreDrawingsForSymbol(symbol);
   ws?.send(JSON.stringify({ type: "select_symbol", symbol, request_id: switchId }));
   ws?.send(JSON.stringify({ type: "options_request", symbol }));
+  requestFootprintHistory(symbol);
+  requestHistoricalBigTrades();
 }
 
 const flowListeners = new Set();
@@ -311,7 +367,7 @@ function normalizeHistory(candles) {
   return [...byTime.values()].sort((a, b) => a.time - b.time);
 }
 
-function updateLiveFootprint(candleTime, deltas, tickSize) {
+function updateLiveFootprint(candleTime, deltas, tickSize, maxLevels) {
   for (const time of liveFootprints.keys()) {
     if (time < candleTime - CONFIG.candleSpanMs) liveFootprints.delete(time);
   }
@@ -322,7 +378,18 @@ function updateLiveFootprint(candleTime, deltas, tickSize) {
 
   let footprint = liveFootprints.get(candleTime);
   if (!footprint) {
-    footprint = { tickSize: step, lowKey: Infinity, highKey: -Infinity, trades: new Map() };
+    const configuredMaxLevels = Number(maxLevels);
+    // Old backend builds don't send the configured cap. Preserve their former
+    // dense-grid behavior while keeping the existing safety bound below.
+    footprint = {
+      tickSize: step,
+      maxLevels: Number.isFinite(configuredMaxLevels) && configuredMaxLevels > 0
+        ? Math.floor(configuredMaxLevels)
+        : 100000,
+      lowKey: Infinity,
+      highKey: -Infinity,
+      trades: new Map()
+    };
     liveFootprints.set(candleTime, footprint);
   }
 
@@ -342,29 +409,33 @@ function updateLiveFootprint(candleTime, deltas, tickSize) {
     level.other += Number(delta.other) || 0;
   }
 
-  const stepKeys = Math.max(1, Math.round(footprint.tickSize * FOOTPRINT_PRICE_SCALE));
-  const count = Math.floor((footprint.highKey - footprint.lowKey) / stepKeys + 0.5) + 1;
-  if (!Number.isFinite(count) || count <= 0 || count > 100000) return null;
-
-  const levels = [];
-  for (let i = 0, key = footprint.lowKey; i < count; ++i, key += stepKeys) {
-    const trades = footprint.trades.get(key);
-    const buy = trades?.buy || 0;
-    const sell = trades?.sell || 0;
-    const other = trades?.other || 0;
-    levels.push({
-      price: key / FOOTPRINT_PRICE_SCALE,
-      buy,
-      sell,
-      other,
-      total: buy + sell + other,
-      delta: buy - sell
-    });
+  const rangeKeys = footprint.highKey - footprint.lowKey + 1;
+  if (!Number.isSafeInteger(rangeKeys) || rangeKeys <= 0 || rangeKeys > 100000) return null;
+  const count = Math.min(footprint.maxLevels, rangeKeys);
+  const binWidth = rangeKeys / count;
+  const merged = Array.from({ length: count }, () => ({ buy: 0, sell: 0, other: 0 }));
+  for (const [key, trades] of footprint.trades) {
+    const bin = Math.min(count - 1, Math.floor((key - footprint.lowKey) / binWidth));
+    merged[bin].buy += trades.buy;
+    merged[bin].sell += trades.sell;
+    merged[bin].other += trades.other;
   }
+  const levels = merged.map((trades, i) => {
+    const centerKey = footprint.lowKey + (i + 0.5) * binWidth;
+    return {
+      price: centerKey / FOOTPRINT_PRICE_SCALE,
+      buy: trades.buy,
+      sell: trades.sell,
+      other: trades.other,
+      total: trades.buy + trades.sell + trades.other,
+      delta: trades.buy - trades.sell
+    };
+  });
+  const mergedTickSize = Math.max(footprint.tickSize, binWidth / FOOTPRINT_PRICE_SCALE);
 
   return {
     source: "live-ticks",
-    tickSize: footprint.tickSize,
+    tickSize: mergedTickSize,
     low: footprint.lowKey / FOOTPRINT_PRICE_SCALE,
     high: footprint.highKey / FOOTPRINT_PRICE_SCALE,
     levelCount: levels.length,
@@ -399,13 +470,13 @@ class BrokerDataProvider {
     return symbolKey(String(footprint?.base || symbol || "").replace(/^(fyers|coinbase):/i, ""));
   }
 
-  async getBars(symbol, _timeframe, range) {
+  async getBars(symbol, timeframe, range) {
     await historyReady;
 
     const footprintRequest = parseFootprintSeries(symbol);
     const base = this.requestedBase(symbol);
     if (base !== CONFIG.symbol.toUpperCase()) return [];
-    let bars = historyBars.slice();
+    let bars = aggregateBars(historyBars, timeframe);
     const from = Number(range?.from);
     const to = Number(range?.to);
     const limit = Number(range?.limit);
@@ -419,13 +490,24 @@ class BrokerDataProvider {
     return footprintRequest ? bars.map(bar => asFootprintSeriesBar(bar, footprintRequest)) : bars;
   }
 
-  subscribe(symbol, _timeframe, onBar) {
+  subscribe(symbol, timeframe, onBar) {
     const footprintRequest = parseFootprintSeries(symbol);
     const base = this.requestedBase(symbol);
+    const interval = timeframeDurationMs(timeframe);
     const listener = {
       onBar: bar => {
         if (base !== CONFIG.symbol.toUpperCase()) return;
-        onBar(footprintRequest ? asFootprintSeriesBar(bar, footprintRequest) : bar);
+        if (interval <= CONFIG.candleSpanMs) {
+          onBar(footprintRequest ? asFootprintSeriesBar(bar, footprintRequest) : bar);
+          return;
+        }
+        const bucket = Math.floor(Number(bar.time) / interval) * interval;
+        if (!Number.isFinite(bucket)) return;
+        // The source callback sends a full snapshot of the forming 1m bar on
+        // every tick. Rebuild this bucket from the raw history to avoid adding
+        // that cumulative volume repeatedly.
+        const activeBar = aggregateBars(historyBars.filter(item => item.time >= bucket && item.time < bucket + interval), timeframe)[0] || { ...bar, time: bucket };
+        onBar(footprintRequest ? asFootprintSeriesBar(activeBar, footprintRequest) : { ...activeBar });
       },
       active: true
     };
@@ -442,28 +524,63 @@ class BrokerDataProvider {
     // index and Pine request.security resolver recognize them as first-class.
     // Price-keyed .FP_*_AT_<key> requests remain handled by parseFootprintSeries.
     const exchange = CONFIG.symbol.match(/^([A-Z]+):/i)?.[1] || "NSE";
-    const ticker = CONFIG.broker === "FYERS" ? CONFIG.symbol.replace(/^[A-Z]+:/i, "") : CONFIG.symbol;
+    const isIndianBroker = CONFIG.broker === "FYERS" || CONFIG.broker === "ANGELONE";
+    const ticker = isIndianBroker ? CONFIG.symbol.replace(/^[A-Z]+:/i, "") : CONFIG.symbol;
     return [...companies, ...FOOTPRINT_SYMBOL_SUFFIXES.map(suffix => ({
       ticker: `${ticker}${suffix}`,
       description: `${CONFIG.symbol}${suffix}`,
-      prefix: CONFIG.broker === "FYERS" ? exchange : "",
+      prefix: isIndianBroker ? exchange : "",
       type: "synthetic"
     }))];
   }
 
   async getSymbolInfo(symbol) {
-    const baseTicker = String(symbol || "").replace(/^(NSE:|BSE:|COINBASE:)/i, "").toUpperCase();
+    const baseTicker = String(symbol || "").replace(/^(NSE:|BSE:|MCX:|CDS:|COINBASE:)/i, "").toUpperCase();
     const company = (await loadNseCompanyCatalog()).find(item => item.ticker.toUpperCase() === baseTicker);
+    const isIndianBroker = CONFIG.broker === "FYERS" || CONFIG.broker === "ANGELONE";
     return {
       ticker: symbol || CONFIG.symbol,
       description: company?.description || symbol || CONFIG.symbol,
       pricescale: 100,
       minmov: 1,
-      session: CONFIG.broker === "FYERS" ? "0915-1530" : "24x7",
+      session: isIndianBroker ? "0915-1530" : "24x7",
       timezone: CONFIG.timezone,
-      type: company?.type || (CONFIG.broker === "FYERS" ? "stock" : "crypto")
+      type: company?.type || (isIndianBroker ? "stock" : "crypto")
     };
   }
+}
+
+function timeframeDurationMs(timeframe) {
+  const tf = String(timeframe || "1").trim();
+  if (/^d$/i.test(tf)) return 86400000;
+  if (/^w$/i.test(tf)) return 7 * 86400000;
+  if (/^m$/i.test(tf)) return 30 * 86400000;
+  const match = /^(\d+)\s*(m|h|d|w)?$/i.exec(tf);
+  if (!match) return CONFIG.candleSpanMs;
+  const value = Number(match[1]);
+  const unit = (match[2] || "m").toLowerCase();
+  return value * ({ m: 60000, h: 3600000, d: 86400000, w: 604800000 }[unit]);
+}
+
+function aggregateBars(bars, timeframe) {
+  const interval = timeframeDurationMs(timeframe);
+  if (interval <= CONFIG.candleSpanMs) return bars.slice();
+  const grouped = new Map();
+  for (const bar of bars) {
+    const bucket = Math.floor(Number(bar.time) / interval) * interval;
+    if (!Number.isFinite(bucket)) continue;
+    const existing = grouped.get(bucket);
+    if (!existing) grouped.set(bucket, { ...bar, time: bucket });
+    else {
+      existing.high = Math.max(existing.high, bar.high);
+      existing.low = Math.min(existing.low, bar.low);
+      existing.close = bar.close;
+      existing.volume = (Number(existing.volume) || 0) + (Number(bar.volume) || 0);
+      existing.buy = (Number(existing.buy) || 0) + (Number(bar.buy) || 0);
+      existing.sell = (Number(existing.sell) || 0) + (Number(bar.sell) || 0);
+    }
+  }
+  return [...grouped.values()].sort((a, b) => a.time - b.time);
 }
 
 // ── Vela Workspace initialisation ─────────────────────────────────────
@@ -498,15 +615,205 @@ registerWidgetAction({
   run: togglePineEditor
 });
 
+registerWidgetAction({
+  id: "time-sales",
+  target: "topbar",
+  label: "Time & Sales",
+  align: "right",
+  order: -3,
+  run: toggleTimeSales
+});
+
+const timeSalesPanel = document.getElementById("time-sales-panel");
+const timeSalesViewport = document.getElementById("time-sales-viewport");
+const timeSalesRowsElement = document.getElementById("time-sales-rows");
+const timeSalesStatus = document.getElementById("time-sales-status");
+const TIME_SALES_ROW_HEIGHT = 27;
+const TIME_SALES_BUFFER_ROWS = 10;
+const TIME_SALES_SETTINGS_KEY = "tradingengine.timeSales.settings.v1";
+let timeSalesRows = [];
+let timeSalesFilteredRows = [];
+let timeSalesMaxRows = 2000;
+let timeSalesBySequence = new Map();
+let pendingTimeSalesTrades = [];
+let timeSalesUpdateTimer = null;
+let timeSalesSettings = (() => {
+  try { return { buy: "#22c55e", sell: "#ef4444", background: "#151619", filterMode: "all", threshold: 0, percentile: 95, ...JSON.parse(localStorage.getItem(TIME_SALES_SETTINGS_KEY) || "{}") }; }
+  catch { return { buy: "#22c55e", sell: "#ef4444", background: "#151619", filterMode: "all", threshold: 0, percentile: 95 }; }
+})();
+for (const [key, id] of [["buy", "time-sales-buy-color"], ["sell", "time-sales-sell-color"], ["background", "time-sales-bg-color"]]) {
+  const input = document.getElementById(id);
+  input.value = timeSalesSettings[key];
+  input.addEventListener("input", () => {
+    timeSalesSettings[key] = input.value;
+    localStorage.setItem(TIME_SALES_SETTINGS_KEY, JSON.stringify(timeSalesSettings));
+    timeSalesPanel.style.setProperty(key === "background" ? "--ts-bg" : `--ts-${key}`, input.value);
+    renderTimeSales();
+  });
+}
+timeSalesPanel.style.setProperty("--ts-bg", timeSalesSettings.background);
+timeSalesPanel.style.setProperty("--ts-buy", timeSalesSettings.buy);
+timeSalesPanel.style.setProperty("--ts-sell", timeSalesSettings.sell);
+const timeSalesSettingsElement = document.getElementById("time-sales-settings");
+const timeSalesSettingsToggle = document.getElementById("time-sales-settings-toggle");
+const timeSalesFilterMode = document.getElementById("time-sales-filter-mode");
+const timeSalesThreshold = document.getElementById("time-sales-threshold");
+const timeSalesPercentile = document.getElementById("time-sales-percentile");
+timeSalesFilterMode.value = ["all", "threshold", "percentile"].includes(timeSalesSettings.filterMode) ? timeSalesSettings.filterMode : "all";
+timeSalesThreshold.value = Math.max(0, Number(timeSalesSettings.threshold) || 0);
+timeSalesPercentile.value = Math.min(99.9, Math.max(50, Number(timeSalesSettings.percentile) || 95));
+function syncTimeSalesFilterControls() {
+  document.getElementById("time-sales-threshold-control").hidden = timeSalesFilterMode.value !== "threshold";
+  document.getElementById("time-sales-percentile-control").hidden = timeSalesFilterMode.value !== "percentile";
+}
+function updateTimeSalesFilterSettings() {
+  timeSalesSettings.filterMode = timeSalesFilterMode.value;
+  timeSalesSettings.threshold = Math.max(0, Number(timeSalesThreshold.value) || 0);
+  timeSalesSettings.percentile = Math.min(99.9, Math.max(50, Number(timeSalesPercentile.value) || 95));
+  localStorage.setItem(TIME_SALES_SETTINGS_KEY, JSON.stringify(timeSalesSettings));
+  syncTimeSalesFilterControls();
+  rebuildFilteredTimeSales();
+}
+timeSalesFilterMode.addEventListener("change", updateTimeSalesFilterSettings);
+timeSalesThreshold.addEventListener("input", updateTimeSalesFilterSettings);
+timeSalesPercentile.addEventListener("input", updateTimeSalesFilterSettings);
+syncTimeSalesFilterControls();
+timeSalesSettingsToggle.addEventListener("click", () => {
+  timeSalesSettingsElement.hidden = !timeSalesSettingsElement.hidden;
+  timeSalesSettingsToggle.setAttribute("aria-expanded", String(!timeSalesSettingsElement.hidden));
+});
+function closeTimeSales() {
+  timeSalesPanel.hidden = true;
+  timeSalesSettingsElement.hidden = true;
+  timeSalesSettingsToggle.setAttribute("aria-expanded", "false");
+  document.body.classList.remove("time-sales-open");
+}
+document.getElementById("time-sales-close").addEventListener("click", closeTimeSales);
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || timeSalesPanel.hidden) return;
+  if (!timeSalesSettingsElement.hidden) {
+    timeSalesSettingsElement.hidden = true;
+    timeSalesSettingsToggle.setAttribute("aria-expanded", "false");
+  } else closeTimeSales();
+});
+timeSalesViewport.addEventListener("scroll", renderTimeSales, { passive: true });
+
+function toggleTimeSales() {
+  timeSalesPanel.hidden = !timeSalesPanel.hidden;
+  document.body.classList.toggle("time-sales-open", !timeSalesPanel.hidden);
+  if (!timeSalesPanel.hidden) {
+    ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "time_sales_request", symbol: CONFIG.symbol }));
+    requestAnimationFrame(renderTimeSales);
+  }
+}
+
+function acceptTimeSalesTrades(trades, replace = false) {
+  if (replace) {
+    timeSalesBySequence.clear();
+    pendingTimeSalesTrades = [];
+    for (const trade of trades || []) {
+      const sequence = Number(trade.sequence);
+      if (Number.isFinite(sequence)) timeSalesBySequence.set(sequence, trade);
+    }
+    timeSalesRows = [...timeSalesBySequence.values()].sort((a, b) => Number(b.sequence) - Number(a.sequence)).slice(0, timeSalesMaxRows);
+    timeSalesBySequence = new Map(timeSalesRows.map(trade => [Number(trade.sequence), trade]));
+    rebuildFilteredTimeSales();
+    return;
+  }
+  pendingTimeSalesTrades.push(...(trades || []));
+  if (timeSalesUpdateTimer !== null) return;
+  timeSalesUpdateTimer = setTimeout(() => {
+    timeSalesUpdateTimer = null;
+    for (const trade of pendingTimeSalesTrades) {
+      const sequence = Number(trade.sequence);
+      if (!Number.isFinite(sequence) || timeSalesBySequence.has(sequence)) continue;
+      timeSalesBySequence.set(sequence, trade);
+      let low = 0, high = timeSalesRows.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (Number(timeSalesRows[mid].sequence) > sequence) low = mid + 1;
+        else high = mid;
+      }
+      timeSalesRows.splice(low, 0, trade);
+    }
+    pendingTimeSalesTrades = [];
+    while (timeSalesRows.length > timeSalesMaxRows) {
+      const removed = timeSalesRows.pop();
+      timeSalesBySequence.delete(Number(removed.sequence));
+    }
+    rebuildFilteredTimeSales();
+  }, 100);
+}
+
+function rebuildFilteredTimeSales() {
+  const mode = timeSalesFilterMode.value;
+  let cutoff = 0;
+  if (mode === "threshold") cutoff = Math.max(0, Number(timeSalesThreshold.value) || 0);
+  else if (mode === "percentile" && timeSalesRows.length) {
+    const sortedVolumes = timeSalesRows.map(trade => Math.abs(Number(trade.volume) || 0)).sort((a, b) => a - b);
+    const percentile = Math.min(99.9, Math.max(50, Number(timeSalesPercentile.value) || 95));
+    cutoff = sortedVolumes[Math.min(sortedVolumes.length - 1, Math.ceil((percentile / 100) * sortedVolumes.length) - 1)] || 0;
+  }
+  timeSalesFilteredRows = mode === "all"
+    ? timeSalesRows
+    : timeSalesRows.filter(trade => Math.abs(Number(trade.volume) || 0) > cutoff);
+  const filterDescription = mode === "threshold" ? ` · volume > ${cutoff}`
+    : mode === "percentile" ? ` · > ${Number(timeSalesPercentile.value) || 95}th percentile (${cutoff})` : "";
+  timeSalesStatus.textContent = `${timeSalesFilteredRows.length.toLocaleString()} shown · ${timeSalesRows.length.toLocaleString()} retained${filterDescription}`;
+  renderTimeSales();
+}
+
+function renderTimeSales() {
+  if (!timeSalesRowsElement || timeSalesPanel.hidden) return;
+  const visibleCount = Math.ceil(timeSalesViewport.clientHeight / TIME_SALES_ROW_HEIGHT);
+  const first = Math.max(0, Math.floor(timeSalesViewport.scrollTop / TIME_SALES_ROW_HEIGHT) - TIME_SALES_BUFFER_ROWS);
+  const end = Math.min(timeSalesFilteredRows.length, first + visibleCount + TIME_SALES_BUFFER_ROWS * 2);
+  const visibleRows = timeSalesFilteredRows.slice(first, end);
+  const maxVolume = Math.max(1, ...visibleRows.map(row => Math.abs(Number(row.volume) || 0)));
+  const fragment = document.createDocumentFragment();
+  const spacerTop = document.createElement("div");
+  spacerTop.style.height = `${first * TIME_SALES_ROW_HEIGHT}px`;
+  fragment.append(spacerTop);
+  for (const trade of visibleRows) {
+    const row = document.createElement("div");
+    const volume = Number(trade.volume) || 0;
+    const side = volume >= 0 ? "buy" : "sell";
+    const opacity = 0.18 + 0.72 * Math.sqrt(Math.abs(volume) / maxVolume);
+    row.className = "ts-row";
+    row.style.backgroundColor = `color-mix(in srgb, ${timeSalesSettings[side]} ${Math.round(opacity * 100)}%, transparent)`;
+    const timeCell = document.createElement("span");
+    timeCell.textContent = new Date(Number(trade.time)).toLocaleTimeString();
+    const volumeCell = document.createElement("span");
+    volumeCell.className = `ts-${side}`;
+    volumeCell.textContent = `${volume > 0 ? "+" : ""}${volume}`;
+    const priceCell = document.createElement("span");
+    priceCell.textContent = Number(trade.price).toLocaleString(undefined, { maximumFractionDigits: 8 });
+    row.append(timeCell, volumeCell, priceCell);
+    fragment.append(row);
+  }
+  const spacerBottom = document.createElement("div");
+  spacerBottom.style.height = `${Math.max(0, timeSalesFilteredRows.length - end) * TIME_SALES_ROW_HEIGHT}px`;
+  fragment.append(spacerBottom);
+  timeSalesRowsElement.replaceChildren(fragment);
+}
+
 const BIG_TRADES_STORAGE_KEY = "tradingengine.bigTrades.v1";
 const BIG_TRADES_ANALYSIS_KEY = `${BIG_TRADES_STORAGE_KEY}.aggregated-flow.v4`;
 const BIG_TRADES_DEFAULTS = {
-  sampleCount: 500, inputType: "quantity", filterMode: "automatic", minTradeSize: 0, maxTradeSize: 0,
+  sampleCount: 500, inputType: "quantity", filterMode: "manual", minTradeSize: 10000, maxTradeSize: 0,
   minSizePercentile: 95,
-  intensity: "Medium", recalibration: "weekly", shape: "circle", hollow: true, showText: false,
+  intensity: "Medium", recalibration: "weekly", shape: "circle", hollow: false, showText: true,
   stdScaling: true, minSize: 5, maxSize: 28, minOpacity: 25, maxOpacity: 90,
   askColor: "#22c55e", bidColor: "#ef4444", insideBar: false, textSize: 11, textColor: "#ffffff"
 };
+// const BIG_TRADES_DEFAULTS = {
+// sampleCount: 500, inputType: "quantity", filterMode: "automatic", minTradeSize: 0, maxTradeSize: 0,
+// minSizePercentile: 95,
+// intensity: "Medium", recalibration: "weekly", shape: "circle", hollow: true, showText: false,
+// stdScaling: true, minSize: 5, maxSize: 28, minOpacity: 25, maxOpacity: 90,
+// askColor: "#22c55e", bidColor: "#ef4444", insideBar: false, textSize: 11, textColor: "#ffffff"
+// };
+
 let bigTradeSettings = (() => {
   try {
     const saved = JSON.parse(localStorage.getItem(BIG_TRADES_STORAGE_KEY) || "{}");
@@ -516,9 +823,9 @@ let bigTradeSettings = (() => {
   }
   catch { return { ...BIG_TRADES_DEFAULTS }; }
 })();
-const bigTradeSamples = [];
+let bigTradeSamples = [];
 let bigTradeSampleStart = 0;
-const bigTradeBubbles = [];
+let bigTradeBubbles = [];
 let bigTradeBubbleStart = 0;
 let bigTradeSum = 0, bigTradeSumSq = 0, bigTradeThresholds = { low: Infinity, medium: Infinity, strong: Infinity };
 let bigTradeLastAnalysis = 0, bigTradeAnalysisRecord = null;
@@ -526,13 +833,154 @@ let bigTradePreviousPrice = 0, bigTradeVolatility = 0, bigTradeTrend = 0;
 let bigTradesEnabled = true;
 let bigTradeBuyDominantPackets = 0, bigTradeSellDominantPackets = 0;
 let bigTradeGreenBubbles = 0, bigTradeRedBubbles = 0, bigTradeLastStatsPaint = 0;
+let historicalTickDataReady = false;
+const historicalTickDataReadySymbols = new Set();
+let historicalBigTradeRequestId = 0;
+let historicalBigTradeRequestTimer = null;
+let historicalBigTradeUpdatePending = false;
+let historicalBigTradeBuffer = [];
+let historicalBigTradeBufferRequestId = 0;
+const bigTradeStatesBySymbol = new Map();
+let bigTradeStateSymbol = CONFIG.symbol;
 const bigTradeSinks = new Set();
 function notifyBigTrades() { for (const sink of bigTradeSinks) sink.refresh(); }
+function requestHistoricalBigTrades() {
+  historicalBigTradeUpdatePending = true;
+  if (!historicalTickDataReady || ws?.readyState !== WebSocket.OPEN) return;
+  clearTimeout(historicalBigTradeRequestTimer);
+  historicalBigTradeRequestTimer = setTimeout(() => {
+    const mode = bigTradeSettings.filterMode;
+    const configuredMin = Math.max(0, Number(bigTradeSettings.minTradeSize) || 0);
+    const autoMin = Number.isFinite(bigTradeThresholds.low) ? bigTradeThresholds.low : 0;
+    const minSize = mode === "automatic" ? Math.max(configuredMin, autoMin) : configuredMin;
+    const requestId = ++historicalBigTradeRequestId;
+    console.info("[big trades] filtering historical ticks", bigTradeStateSymbol, requestId, minSize);
+    ws.send(JSON.stringify({
+      type: "historical_big_trades_request",
+      symbol: bigTradeStateSymbol,
+      request_id: requestId,
+      min_size: minSize,
+      max_size: Math.max(0, Number(bigTradeSettings.maxTradeSize) || 0),
+      input_type: bigTradeSettings.inputType
+    }));
+    historicalBigTradeUpdatePending = false;
+  }, 80);
+}
+
+function applyHistoricalBigTrades(msg) {
+  if (symbolKey(msg.symbol) !== symbolKey(bigTradeStateSymbol)
+      || Number(msg.request_id) !== historicalBigTradeRequestId) return;
+  const historical = msg.trades || [];
+
+  const live = bigTradeBubbles.slice(bigTradeBubbleStart).filter(bubble => !bubble.historical);
+  const merged = [];
+  let liveAt = 0, historicalAt = 0;
+  while (liveAt < live.length || historicalAt < historical.length) {
+    if (historicalAt >= historical.length || (liveAt < live.length && live[liveAt].time <= historical[historicalAt].time))
+      merged.push(live[liveAt++]);
+    else merged.push(historical[historicalAt++]);
+  }
+  bigTradeBubbles = merged.slice(-50000);
+  bigTradeBubbleStart = 0;
+  saveBigTradeState();
+  notifyBigTrades();
+  console.info("[big trades] historical markers ready", bigTradeStateSymbol, historical.length);
+}
+
+function receiveHistoricalBigTradeChunk(msg) {
+  const requestId = Number(msg.request_id);
+  if (requestId !== historicalBigTradeRequestId) return;
+  if (historicalBigTradeBufferRequestId !== requestId) {
+    historicalBigTradeBufferRequestId = requestId;
+    historicalBigTradeBuffer = [];
+  }
+  for (const trade of msg.trades || []) {
+    const time = Number(trade.time), price = Number(trade.price), size = Number(trade.size);
+    if (!Number.isFinite(time) || !Number.isFinite(price) || !Number.isFinite(size)) continue;
+    historicalBigTradeBuffer.push({ time, price, size,
+      side: trade.side === "ask" ? "ask" : "bid", intensity: "Low",
+      score: Number(trade.score) || 0.65, historical: true });
+  }
+  if (msg.final) {
+    applyHistoricalBigTrades({ ...msg, trades: historicalBigTradeBuffer });
+    historicalBigTradeBuffer = [];
+    historicalBigTradeBufferRequestId = 0;
+  }
+}
+
+function insertBigTradeBubble(bubble) {
+  let low = bigTradeBubbleStart;
+  let high = bigTradeBubbles.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (bigTradeBubbles[middle].time <= bubble.time) low = middle + 1;
+    else high = middle;
+  }
+  const oldStart = bigTradeBubbleStart;
+  bigTradeBubbles.splice(low, 0, bubble);
+  if (low < oldStart) bigTradeBubbleStart++;
+}
+function saveBigTradeState(symbol = bigTradeStateSymbol) {
+  if (!symbol) return;
+  bigTradeStatesBySymbol.set(symbol, {
+    samples: bigTradeSamples, sampleStart: bigTradeSampleStart, bubbles: bigTradeBubbles, bubbleStart: bigTradeBubbleStart,
+    sum: bigTradeSum, sumSq: bigTradeSumSq, thresholds: bigTradeThresholds, lastAnalysis: bigTradeLastAnalysis,
+    analysisRecord: bigTradeAnalysisRecord, previousPrice: bigTradePreviousPrice, volatility: bigTradeVolatility, trend: bigTradeTrend,
+    buyDominant: bigTradeBuyDominantPackets, sellDominant: bigTradeSellDominantPackets,
+    greenBubbles: bigTradeGreenBubbles, redBubbles: bigTradeRedBubbles
+  });
+}
+function activateBigTradeState(symbol) {
+  if (!symbol || symbol === bigTradeStateSymbol) return;
+  saveBigTradeState();
+  bigTradeStateSymbol = symbol;
+  const state = bigTradeStatesBySymbol.get(symbol);
+  let savedAnalysis = state?.analysisRecord || null;
+  if (!savedAnalysis) {
+    try { savedAnalysis = JSON.parse(localStorage.getItem(`${BIG_TRADES_ANALYSIS_KEY}.${symbol}`) || "null"); } catch { }
+  }
+  bigTradeSamples = state?.samples || [];
+  bigTradeSampleStart = state?.sampleStart || 0;
+  bigTradeBubbles = state?.bubbles || [];
+  bigTradeBubbleStart = state?.bubbleStart || 0;
+  bigTradeSum = state?.sum || 0;
+  bigTradeSumSq = state?.sumSq || 0;
+  bigTradeThresholds = state?.thresholds || savedAnalysis?.thresholds || { low: Infinity, medium: Infinity, strong: Infinity };
+  bigTradeLastAnalysis = state?.lastAnalysis || Number(savedAnalysis?.at) || 0;
+  bigTradeAnalysisRecord = savedAnalysis;
+  bigTradePreviousPrice = state?.previousPrice || 0;
+  bigTradeVolatility = state?.volatility || 0;
+  bigTradeTrend = state?.trend || 0;
+  bigTradeBuyDominantPackets = state?.buyDominant || 0;
+  bigTradeSellDominantPackets = state?.sellDominant || 0;
+  bigTradeGreenBubbles = state?.greenBubbles || 0;
+  bigTradeRedBubbles = state?.redBubbles || 0;
+  const status = document.getElementById("big-trades-status");
+  if (status) status.textContent = savedAnalysis
+    ? `${symbol.replace(/^[A-Z]+:/i, "")} analysis · ${savedAnalysis.sampleCount || 0} samples · Low ${formatBigTradeNumber(bigTradeThresholds.low)}, Medium ${formatBigTradeNumber(bigTradeThresholds.medium)}, Strong ${formatBigTradeNumber(bigTradeThresholds.strong)}.`
+    : `${symbol.replace(/^[A-Z]+:/i, "")} · collecting samples for automatic thresholds.`;
+}
+function withBigTradeSymbol(symbol, callback) {
+  if (symbol === bigTradeStateSymbol) return callback();
+  const priorSymbol = bigTradeStateSymbol;
+  activateBigTradeState(symbol);
+  try { return callback(); }
+  finally { activateBigTradeState(priorSymbol); }
+}
 function toggleBigTrades() {
   const panel = document.getElementById("big-trades-panel");
   if (panel) panel.hidden = !panel.hidden;
 }
 // registerWidgetAction({ id: "big-trades", target: "topbar", label: "Big Trades", align: "right", run: toggleBigTrades });
+
+function colorPickerValue(value, fallback = "#ffffff") {
+  const color = String(value ?? "").trim();
+  if (/^#[\da-f]{6}$/i.test(color)) return color;
+  // The chart accepts CSS #RRGGBBAA, but <input type="color"> only accepts RGB.
+  if (/^#[\da-f]{8}$/i.test(color)) return color.slice(0, 7);
+  if (/^#[\da-f]{3}$/i.test(color)) return "#" + [...color.slice(1)].map(channel => channel + channel).join("");
+  return fallback;
+}
 
 function addBigTradeSample(value) {
   if (!(value > 0) || !Number.isFinite(value)) return;
@@ -545,7 +993,7 @@ function addBigTradeSample(value) {
     bigTradeSamples.splice(0, bigTradeSampleStart); bigTradeSampleStart = 0;
   }
 }
-function recalibrateBigTrades(now = Date.now(), force = false) {
+function recalibrateBigTrades(now = Date.now(), force = false, updateStatus = true) {
   // const interval = bigTradeSettings.recalibration === "monthly" ? 30 * 86400000 : 7 * 86400000;
   if (bigTradeSamples.length - bigTradeSampleStart < 1000) return;   // need a real sample
   if (!force && now - bigTradeLastAnalysis < 5000) return;          // refresh every 5s
@@ -566,12 +1014,14 @@ function recalibrateBigTrades(now = Date.now(), force = false) {
     at: now, cadence: bigTradeSettings.recalibration, sampleCount: sorted.length, dataSource: "aggregated-flow",
     thresholds: { ...bigTradeThresholds }, volatility: bigTradeVolatility, trend: bigTradeTrend
   };
-  try { localStorage.setItem(BIG_TRADES_ANALYSIS_KEY, JSON.stringify(bigTradeAnalysisRecord)); } catch { }
-  const status = document.getElementById("big-trades-status");
-  if (status) status.textContent = `Calibrated ${new Date(now).toLocaleString()} · ${sorted.length} samples · ${bigTradeSettings.recalibration} recalibration · Low ${formatBigTradeNumber(bigTradeThresholds.low)}, Medium ${formatBigTradeNumber(bigTradeThresholds.medium)}, Strong ${formatBigTradeNumber(bigTradeThresholds.strong)}.`;
+  if (updateStatus) {
+    try { localStorage.setItem(`${BIG_TRADES_ANALYSIS_KEY}.${bigTradeStateSymbol}`, JSON.stringify(bigTradeAnalysisRecord)); } catch { }
+    const status = document.getElementById("big-trades-status");
+    if (status) status.textContent = `Calibrated ${new Date(now).toLocaleString()} · ${sorted.length} samples · ${bigTradeSettings.recalibration} recalibration · Low ${formatBigTradeNumber(bigTradeThresholds.low)}, Medium ${formatBigTradeNumber(bigTradeThresholds.medium)}, Strong ${formatBigTradeNumber(bigTradeThresholds.strong)}.`;
+  }
 }
 function formatBigTradeNumber(value) { return Number.isFinite(value) ? Number(value.toPrecision(4)).toString() : "—"; }
-function onBigTradeFlow(msg) {
+function onBigTradeFlow(msg, notify = true) {
   const time = Number(msg.time), price = Number(msg.ltp);
   if (!Number.isFinite(time) || !Number.isFinite(price)) return;
   const returns = bigTradePreviousPrice ? Math.abs(price / bigTradePreviousPrice - 1) : 0;
@@ -586,7 +1036,7 @@ function onBigTradeFlow(msg) {
   if (buy > sell) bigTradeBuyDominantPackets++;
   else if (sell > buy) bigTradeSellDominantPackets++;
   const now = Date.now();
-  if (now - bigTradeLastStatsPaint >= 1000) {
+  if (notify && now - bigTradeLastStatsPaint >= 1000) {
     bigTradeLastStatsPaint = now;
     const stats = document.getElementById("big-trades-flow-stats");
     if (stats) stats.textContent = `Packets buy/sell-dominant: ${bigTradeBuyDominantPackets}/${bigTradeSellDominantPackets} · plotted green/red: ${bigTradeGreenBubbles}/${bigTradeRedBubbles}`;
@@ -596,7 +1046,7 @@ function onBigTradeFlow(msg) {
   const mode = bigTradeSettings.filterMode;
   const sampleSize = bigTradeSettings.inputType === "notional" ? sizeBase * price : sizeBase;
   addBigTradeSample(sampleSize);
-  if (mode === "automatic") recalibrateBigTrades(now);
+  if (mode === "automatic") recalibrateBigTrades(now, false, notify);
   const side = buy >= sell ? "ask" : "bid";
   const min = Number(bigTradeSettings.minTradeSize) || 0;
   const max = Number(bigTradeSettings.maxTradeSize) || 0;
@@ -612,22 +1062,25 @@ function onBigTradeFlow(msg) {
   const sampleStd = activeSampleCount > 1 ? Math.sqrt(Math.max(0, bigTradeSumSq / activeSampleCount - mean ** 2)) : 0;
   const score = bigTradeSettings.stdScaling && sampleStd > 0 ? Math.max(0, Math.min(1, (size - mean) / (3 * sampleStd))) :
     (intensity === "Strong" ? 1 : intensity === "Medium" ? 0.65 : 0.3);
-  bigTradeBubbles.push({ time, price, size, side, intensity, score });
+  insertBigTradeBubble({ time, price, size, side, intensity, score });
   if (side === "ask") bigTradeGreenBubbles++; else bigTradeRedBubbles++;
-  const cutoff = time - 2 * 86400000;
+  const cutoff = time - 7 * 86400000;
   while (bigTradeBubbleStart < bigTradeBubbles.length &&
-    (bigTradeBubbles.length - bigTradeBubbleStart > 12000 || bigTradeBubbles[bigTradeBubbleStart].time < cutoff)) bigTradeBubbleStart++;
+    (bigTradeBubbles.length - bigTradeBubbleStart > 50000 || bigTradeBubbles[bigTradeBubbleStart].time < cutoff)) bigTradeBubbleStart++;
   if (bigTradeBubbleStart > 4096 && bigTradeBubbleStart * 2 > bigTradeBubbles.length) {
     bigTradeBubbles.splice(0, bigTradeBubbleStart); bigTradeBubbleStart = 0;
   }
-  notifyBigTrades();
+  saveBigTradeState();
+  if (notify) notifyBigTrades();
 }
 function initBigTradesPanel() {
   const panel = document.getElementById("big-trades-panel");
   if (!panel) return;
   for (const input of panel.querySelectorAll("[data-bt]")) {
     const key = input.dataset.bt;
-    if (input.type === "checkbox") input.checked = !!bigTradeSettings[key]; else input.value = bigTradeSettings[key];
+    if (input.type === "checkbox") input.checked = !!bigTradeSettings[key];
+    else if (input.type === "color") input.value = colorPickerValue(bigTradeSettings[key], BIG_TRADES_DEFAULTS[key]);
+    else input.value = bigTradeSettings[key];
     input.addEventListener("change", () => {
       bigTradeSettings[key] = input.type === "checkbox" ? input.checked : input.type === "number" ? Number(input.value) : input.value;
       if (key === "sampleCount") {
@@ -638,11 +1091,12 @@ function initBigTradesPanel() {
       }
       try { localStorage.setItem(BIG_TRADES_STORAGE_KEY, JSON.stringify(bigTradeSettings)); } catch { }
       if (key === "intensity" || key === "recalibration" || key === "minSizePercentile" || key === "sampleCount") recalibrateBigTrades(Date.now(), true);
+      requestHistoricalBigTrades();
       notifyBigTrades();
     });
   }
   document.getElementById("big-trades-close")?.addEventListener("click", () => { panel.hidden = true; });
-  try { bigTradeAnalysisRecord = JSON.parse(localStorage.getItem(BIG_TRADES_ANALYSIS_KEY) || "null"); } catch { }
+  try { bigTradeAnalysisRecord = JSON.parse(localStorage.getItem(`${BIG_TRADES_ANALYSIS_KEY}.${CONFIG.symbol}`) || localStorage.getItem(BIG_TRADES_ANALYSIS_KEY) || "null"); } catch { }
   if (bigTradeAnalysisRecord) {
     bigTradeLastAnalysis = Number(bigTradeAnalysisRecord.at) || 0;
     bigTradeThresholds = bigTradeAnalysisRecord.thresholds || bigTradeThresholds;
@@ -665,13 +1119,16 @@ registerNativeIndicator({
     { key: "sampleCount", title: "Recent samples (N)", type: "int", defval: BIG_TRADES_DEFAULTS.sampleCount, min: 20, max: 20000, step: 1, group: "Data" },
     { key: "inputType", title: "Input type", type: "string", defval: "quantity", options: ["quantity", "notional", "side"], group: "Data" },
     { key: "filterMode", title: "Filter mode", type: "string", defval: "automatic", options: ["automatic", "manual"], group: "Data" },
-    { key: "minTradeSize", title: "Minimum trade size", type: "float", defval: 0, min: 0, step: 0.01, group: "Data" },
+    // { key: "minTradeSize", title: "Minimum trade size", type: "float", defval: 0, min: 0, step: 0.01, group: "Data" },
+    { key: "minTradeSize", title: "Minimum trade size", type: "float", defval: BIG_TRADES_DEFAULTS.minSize, min: 0, step: 0.01, group: "Data" },
     { key: "maxTradeSize", title: "Maximum trade size (0 = unlimited)", type: "float", defval: 0, min: 0, step: 0.01, group: "Data" },
     { key: "minSizePercentile", title: "Minimum recent size percentile", type: "int", defval: 95, min: 50, max: 99, step: 1, group: "Data" },
     { key: "intensity", title: "Intensity", type: "string", defval: "Medium", options: ["Low", "Medium", "Strong"], group: "Automatic analysis" },
     { key: "recalibration", title: "Recalibration", type: "string", defval: "weekly", options: ["weekly", "monthly"], group: "Automatic analysis" },
-    { key: "hollow", title: "Hollow circles", type: "bool", defval: true, group: "Plot" },
-    { key: "showText", title: "Show text", type: "bool", defval: false, group: "Plot" },
+    // { key: "hollow", title: "Hollow circles", type: "bool", defval: true, group: "Plot" },
+    { key: "hollow", title: "Hollow circles", type: "bool", defval: BIG_TRADES_DEFAULTS.hollow, group: "Plot" },
+    // { key: "showText", title: "Show text", type: "bool", defval: false, group: "Plot" },
+    { key: "showText", title: "Show text", type: "bool", defval: BIG_TRADES_DEFAULTS.text, group: "Plot" },
     { key: "stdScaling", title: "Standard deviation scaling", type: "bool", defval: true, group: "Plot" },
     { key: "minSize", title: "Minimum marker size", type: "int", defval: 5, min: 2, max: 100, step: 1, group: "Plot" },
     { key: "maxSize", title: "Maximum marker size", type: "int", defval: 28, min: 2, max: 100, step: 1, group: "Plot" },
@@ -694,6 +1151,7 @@ registerNativeIndicator({
       for (const key of Object.keys(BIG_TRADES_DEFAULTS)) if (key !== "shape" && inputs[key] !== undefined) bigTradeSettings[key] = inputs[key];
       try { localStorage.setItem(BIG_TRADES_STORAGE_KEY, JSON.stringify(bigTradeSettings)); } catch { }
       if (inputs.intensity !== undefined || inputs.recalibration !== undefined || inputs.minSizePercentile !== undefined || inputs.sampleCount !== undefined) recalibrateBigTrades(Date.now(), true);
+      requestHistoricalBigTrades();
       notifyBigTrades();
     },
     stop() { bigTradesEnabled = false; bigTradeSinks.delete(this); this.context = null; }
@@ -783,8 +1241,91 @@ registerRendererLayer({
 const FOOTPRINT_CHART_TYPE = "footprint";
 // This style paints only bars for which we have tick-level footprint data.
 registerChartType({ id: FOOTPRINT_CHART_TYPE, label: "Footprint", basePainting: "none" });
+const STACKED_IMBALANCE_ID = "stacked-imbalance";
+const STACKED_IMBALANCE_STORAGE_KEY = "tradingengine.stackedImbalance.v1";
+const STACKED_IMBALANCE_DEFAULTS = {
+  ratio: 3, minimumLevels: 3, widthCandles: 5,
+  buyColor: "#22c55e", sellColor: "#ef4444"
+};
+let stackedImbalanceSettings = (() => {
+  try { return { ...STACKED_IMBALANCE_DEFAULTS, ...JSON.parse(localStorage.getItem(STACKED_IMBALANCE_STORAGE_KEY) || "{}") }; }
+  catch { return { ...STACKED_IMBALANCE_DEFAULTS }; }
+})();
+let stackedImbalanceEnabled = false;
+const stackedImbalanceSinks = new Set();
 let footprintCandlesByTime = new Map();
+const requestedFootprintHistory = new Set();
 const volumeDeltaSinks = new Set();
+
+function requestFootprintHistory(symbol = CONFIG.symbol) {
+  const key = symbolKey(symbol);
+  if (!key || requestedFootprintHistory.has(key) || ws?.readyState !== WebSocket.OPEN) return;
+  requestedFootprintHistory.add(key);
+  console.info("[footprint] requesting historical ticks", key);
+  ws.send(JSON.stringify({ type: "footprint_history_request", symbol: key }));
+}
+
+function handleHistoricalFootprint(msg) {
+  const responseSymbol = symbolKey(msg.symbol || CONFIG.symbol);
+  if (responseSymbol !== symbolKey(CONFIG.symbol)) {
+    requestedFootprintHistory.delete(responseSymbol);
+    return;
+  }
+  historicalTickDataReady = true;
+  historicalTickDataReadySymbols.add(responseSymbol);
+  requestHistoricalBigTrades();
+  console.info("[footprint] historical candles received", responseSymbol, msg.candles?.length || 0);
+  if (!Array.isArray(msg.candles) || msg.candles.length === 0) {
+    console.warn("[footprint] no historical tick candles returned", responseSymbol);
+    requestedFootprintHistory.delete(responseSymbol);
+    return;
+  }
+  let storedCount = 0;
+  for (const candle of msg.candles || []) {
+    const time = Number(candle.time);
+    if (!Number.isFinite(time)) continue;
+    const levels = (candle.footprint || []).map(level => {
+      const buy = Number(level.buy) || 0;
+      const sell = Number(level.sell) || 0;
+      const other = Number(level.other) || 0;
+      return { price: Number(level.price) || 0, buy, sell, other,
+        total: buy + sell + other, delta: buy - sell };
+    }).filter(level => level.price > 0);
+    if (!levels.length) continue;
+    const stored = {
+      time,
+      open: Number(candle.open) || 0,
+      high: Number(candle.high) || 0,
+      low: Number(candle.low) || 0,
+      close: Number(candle.close) || 0,
+      footprint: {
+        tickSize: Number(candle.footprint_tick_size) || 1 / FOOTPRINT_PRICE_SCALE,
+        low: Math.min(...levels.map(level => level.price)),
+        high: Math.max(...levels.map(level => level.price)),
+        levels
+      }
+    };
+    footprintCandlesByTime.set(time, stored);
+    storedCount++;
+    const bar = historyBars.find(item => Number(item.time) === time);
+    if (bar) bar.footprint = stored.footprint;
+  }
+  while (footprintCandlesByTime.size > 1000)
+    footprintCandlesByTime.delete(footprintCandlesByTime.keys().next().value);
+  console.info("[footprint] footprint ready", responseSymbol, storedCount, "candles");
+  cacheActiveChart();
+  for (const sink of stackedImbalanceSinks) sink.context?.pushData({ enabled: stackedImbalanceEnabled, updatedAt: Date.now() });
+  if (activeChartStyle === FOOTPRINT_CHART_TYPE) {
+    syncFootprintVolumeBars(true);
+    const latestTime = Math.max(...footprintCandlesByTime.keys());
+    if (Number.isFinite(latestTime)) workspace.chart.setVisibleRange?.({
+      from: latestTime - 11 * CONFIG.candleSpanMs,
+      to: latestTime + CONFIG.candleSpanMs
+    });
+    scaleFootprintPriceAxis();
+    Promise.resolve(workspace.chart.setMarket({ bars: Math.max(1, historyBars.length) })).catch(console.warn);
+  }
+}
 
 function footprintForBarTime(time) {
   const value = Number(time);
@@ -970,6 +1511,10 @@ registerRendererLayer({
         const dpr = coords.dpr;
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+        if (priceStyle === FOOTPRINT_CHART_TYPE && activeChartStyle !== FOOTPRINT_CHART_TYPE) {
+          activeChartStyle = FOOTPRINT_CHART_TYPE;
+          requestFootprintHistory();
+        }
         if (priceStyle !== FOOTPRINT_CHART_TYPE || !bars?.length || bounds.height <= 0) return;
 
         const range = coords.visibleLogicalRange();
@@ -1106,6 +1651,111 @@ registerRendererLayer({
   }
 });
 
+
+registerNativeIndicator({
+  type: STACKED_IMBALANCE_ID, title: "Stacked Imbalance", shortTitle: "Stacked Imbalance", overlay: true, paneHint: "price",
+  inputsSchema: () => [
+    { key: "ratio", title: "Imbalance ratio", type: "float", defval: STACKED_IMBALANCE_DEFAULTS.ratio, min: 1, max: 100, step: 0.1, group: "Detection" },
+    { key: "minimumLevels", title: "Minimum stacked levels", type: "int", defval: STACKED_IMBALANCE_DEFAULTS.minimumLevels, min: 2, max: 50, step: 1, group: "Detection" },
+    { key: "widthCandles", title: "Rectangle width (candles)", type: "int", defval: STACKED_IMBALANCE_DEFAULTS.widthCandles, min: 1, max: 100, step: 1, group: "Plot" },
+    { key: "buyColor", title: "Buy imbalance color", type: "color", defval: STACKED_IMBALANCE_DEFAULTS.buyColor, group: "Plot" },
+    { key: "sellColor", title: "Sell imbalance color", type: "color", defval: STACKED_IMBALANCE_DEFAULTS.sellColor, group: "Plot" }
+  ],
+  defaultInputs: () => ({ ...stackedImbalanceSettings }),
+  create: () => ({
+    context: null,
+    start(context) { this.context = context; stackedImbalanceSinks.add(this); stackedImbalanceEnabled = true; context.emit({}); context.pushData({ enabled: true, updatedAt: Date.now() }); requestFootprintHistory(); },
+    refresh() { this.context?.pushData({ enabled: stackedImbalanceEnabled, updatedAt: Date.now() }); },
+    onBars() { if (stackedImbalanceEnabled) requestFootprintHistory(); }, onViewport() {},
+    suspend() { stackedImbalanceEnabled = false; this.context?.pushData({ enabled: false, updatedAt: Date.now() }); },
+    resume() { stackedImbalanceEnabled = true; this.refresh(); },
+    setInputs(inputs) {
+      if (!inputs) return;
+      for (const key of Object.keys(STACKED_IMBALANCE_DEFAULTS)) if (inputs[key] !== undefined) stackedImbalanceSettings[key] = inputs[key];
+      stackedImbalanceSettings.ratio = Math.max(1, Number(stackedImbalanceSettings.ratio) || STACKED_IMBALANCE_DEFAULTS.ratio);
+      stackedImbalanceSettings.minimumLevels = Math.max(2, Math.round(Number(stackedImbalanceSettings.minimumLevels) || STACKED_IMBALANCE_DEFAULTS.minimumLevels));
+      stackedImbalanceSettings.widthCandles = Math.max(1, Math.round(Number(stackedImbalanceSettings.widthCandles) || STACKED_IMBALANCE_DEFAULTS.widthCandles));
+      try { localStorage.setItem(STACKED_IMBALANCE_STORAGE_KEY, JSON.stringify(stackedImbalanceSettings)); } catch { }
+      this.context?.pushData({ enabled: stackedImbalanceEnabled, updatedAt: Date.now() });
+    },
+    stop() { stackedImbalanceEnabled = false; stackedImbalanceSinks.delete(this); this.context = null; }
+  })
+});
+
+registerRendererLayer({
+  id: STACKED_IMBALANCE_ID, placement: "above-data",
+  create: () => {
+    let canvas, ctx;
+    return {
+      mount(element) { canvas = element; ctx = element.getContext("2d"); },
+      render({ bars, data, coords, scale, bounds }) {
+        if (!ctx || !canvas) return;
+        const dpr = coords.dpr || 1;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+        if (!stackedImbalanceEnabled || !data?.enabled || !bars?.length || bounds.height <= 0) return;
+        const range = coords.visibleLogicalRange();
+        const first = Math.max(0, Math.floor(range.from));
+        const last = Math.min(bars.length - 1, Math.ceil(range.to));
+        const tickKey = (price, tick) => Math.round(price / tick);
+        const ratioLimit = Math.max(1, Number(stackedImbalanceSettings.ratio) || STACKED_IMBALANCE_DEFAULTS.ratio);
+        const minimumLevels = Math.max(2, Math.round(Number(stackedImbalanceSettings.minimumLevels) || STACKED_IMBALANCE_DEFAULTS.minimumLevels));
+        const widthCandles = Math.max(1, Math.round(Number(stackedImbalanceSettings.widthCandles) || STACKED_IMBALANCE_DEFAULTS.widthCandles));
+        const stacks = [];
+        for (let i = first; i <= last; i++) {
+          const footprint = footprintForBarTime(bars[i].time)?.footprint || bars[i].footprint;
+          const levels = footprint?.levels;
+          const tick = Number(footprint?.tickSize);
+          if (!Array.isArray(levels) || !levels.length || !Number.isFinite(tick) || tick <= 0) continue;
+          const byTick = new Map();
+          for (const level of levels) {
+            const price = Number(level.price);
+            if (Number.isFinite(price)) byTick.set(tickKey(price, tick), level);
+          }
+          const flags = [...byTick.entries()].sort((a, b) => a[0] - b[0]).map(([key, level]) => {
+            const buy = Math.max(0, Number(level.buy) || 0);
+            const sell = Math.max(0, Number(level.sell) || 0);
+            const below = byTick.get(key - 1), above = byTick.get(key + 1);
+            const buyRatio = buy >= 1 && below ? buy / Math.max(1, Number(below.sell) || 0) : 0;
+            const sellRatio = sell >= 1 && above ? sell / Math.max(1, Number(above.buy) || 0) : 0;
+            return { key, side: buyRatio >= ratioLimit ? "buy" : sellRatio >= ratioLimit ? "sell" : "", price: Number(level.price) };
+          });
+          let run = [];
+          const saveRun = () => {
+            if (run.length >= minimumLevels) {
+              const side = run[0].side;
+              stacks.push({ side, startIndex: i, low: run[0].price - tick / 2, high: run[run.length - 1].price + tick / 2 });
+            }
+            run = [];
+          };
+          for (const flag of flags) {
+            if (!flag.side) { saveRun(); continue; }
+            if (run.length && (flag.side !== run[0].side || flag.key !== run[run.length - 1].key + 1)) saveRun();
+            run.push(flag);
+          }
+          saveRun();
+        }
+        ctx.save();
+        ctx.beginPath(); ctx.rect(0, bounds.top, coords.width, bounds.height); ctx.clip();
+        for (const stack of stacks) {
+          const endIndex = stack.startIndex + widthCandles - 1;
+          const x0 = coords.logicalToX(stack.startIndex) - coords.bodySpacing() / 2;
+          const x1 = coords.logicalToX(endIndex) + coords.bodySpacing() / 2;
+          const y0 = coords.priceToY(stack.high, scale, bounds);
+          const y1 = coords.priceToY(stack.low, scale, bounds);
+          if (![x0, x1, y0, y1].every(Number.isFinite)) continue;
+          const color = stack.side === "buy" ? stackedImbalanceSettings.buyColor : stackedImbalanceSettings.sellColor;
+          ctx.globalAlpha = 0.16; ctx.fillStyle = color;
+          ctx.fillRect(x0, Math.min(y0, y1), Math.max(1, x1 - x0), Math.max(1, Math.abs(y1 - y0)));
+          ctx.globalAlpha = 0.9; ctx.strokeStyle = color; ctx.lineWidth = 1;
+          ctx.strokeRect(x0 + 0.5, Math.min(y0, y1) + 0.5, Math.max(1, x1 - x0 - 1), Math.max(1, Math.abs(y1 - y0) - 1));
+        }
+        ctx.restore();
+      },
+      destroy() { canvas = null; ctx = null; }
+    };
+  }
+});
 
 // The id equals the lower-cased label on purpose: the style button's aria-label
 // is parsed in readChartStyle(), and priceStyle must match this id.
@@ -1447,6 +2097,16 @@ let liquidityHeatmapLastPublishAt = 0;
 let liquidityHeatmapSettingsVersion = 0;
 const liquidityHeatmapSinks = new Set();
 let liquidityHeatmapHandle = null;
+const EMPTY_LIQUIDITY_HEATMAP = { updatedAt: 0, history: [], settingsVersion: 0 };
+function hasVisibleLiquidityHeatmap() {
+  for (const sink of liquidityHeatmapSinks) if (!sink.hidden && sink.context) return true;
+  return false;
+}
+function clearLiquidityHeatmapHistory() {
+  liquidityHeatmapHistory.length = 0;
+  liquidityHeatmapLastSampleAt = 0;
+  liquidityHeatmapLastPublishAt = 0;
+}
 function packLiquidityLevels(levels) {
   const packed = new Float64Array((levels || []).length * 2);
   let count = 0;
@@ -1464,6 +2124,7 @@ function trimLiquidityHeatmapHistory(now = Date.now()) {
   while (liquidityHeatmapHistory.length && liquidityHeatmapHistory[0].at < cutoff) liquidityHeatmapHistory.shift();
 }
 function publishLiquidityHeatmap(data = null) {
+  if (!hasVisibleLiquidityHeatmap()) return;
   const snapshot = data || { updatedAt: orderBookData.updatedAt, bids: orderBookData.bids, asks: orderBookData.asks };
   const now = Number(snapshot.updatedAt) || Date.now();
   if (now - liquidityHeatmapLastSampleAt >= 1000 || !liquidityHeatmapHistory.length) {
@@ -1497,19 +2158,43 @@ registerNativeIndicator({
   defaultInputs: () => ({ ...liquidityHeatmapSettings }),
   create: () => ({
     context: null,
-    start(context) { this.context = context; context.emit({}); context.pushData({ updatedAt: Date.now(), history: liquidityHeatmapHistory, settingsVersion: liquidityHeatmapSettingsVersion }); liquidityHeatmapSinks.add(this); },
-    onBars() {}, onViewport() {}, suspend() {}, resume() { this.context?.pushData({ updatedAt: Date.now(), history: liquidityHeatmapHistory, settingsVersion: liquidityHeatmapSettingsVersion }); },
+    hidden: false,
+    start(context) {
+      this.context = context;
+      this.hidden = false;
+      context.emit({});
+      liquidityHeatmapSinks.add(this);
+      publishLiquidityHeatmap();
+      context.pushData({ updatedAt: Date.now(), history: liquidityHeatmapHistory, settingsVersion: liquidityHeatmapSettingsVersion });
+    },
+    onBars() { }, onViewport() { },
+    suspend() {
+      this.hidden = true;
+      this.context?.pushData(EMPTY_LIQUIDITY_HEATMAP);
+      if (!hasVisibleLiquidityHeatmap()) clearLiquidityHeatmapHistory();
+    },
+    resume() {
+      this.hidden = false;
+      publishLiquidityHeatmap();
+      this.context?.pushData({ updatedAt: Date.now(), history: liquidityHeatmapHistory, settingsVersion: liquidityHeatmapSettingsVersion });
+    },
     setInputs(inputs) {
       if (!inputs) return;
       Object.assign(liquidityHeatmapSettings, inputs);
       liquidityHeatmapSettingsVersion++;
-      try { localStorage.setItem(LIQUIDITY_HEATMAP_STORAGE_KEY, JSON.stringify(liquidityHeatmapSettings)); } catch {}
+      try { localStorage.setItem(LIQUIDITY_HEATMAP_STORAGE_KEY, JSON.stringify(liquidityHeatmapSettings)); } catch { }
       const now = Date.now();
       trimLiquidityHeatmapHistory(now);
       const payload = { updatedAt: now, history: liquidityHeatmapHistory, settingsVersion: liquidityHeatmapSettingsVersion };
-      for (const sink of liquidityHeatmapSinks) sink.context?.pushData(payload);
+      for (const sink of liquidityHeatmapSinks) if (!sink.hidden) sink.context?.pushData(payload);
     },
-    stop() { liquidityHeatmapSinks.delete(this); this.context = null; }
+    stop() {
+      this.hidden = true;
+      this.context?.pushData(EMPTY_LIQUIDITY_HEATMAP);
+      liquidityHeatmapSinks.delete(this);
+      this.context = null;
+      if (!hasVisibleLiquidityHeatmap()) clearLiquidityHeatmapHistory();
+    }
   })
 });
 
@@ -1955,14 +2640,12 @@ const EMPTY_WALLS = { callWall: 0, putWall: 0 };
 
 const optionsWallsSinks = new Set();
 
-function publishOptionsWalls(msg) {
+function publishOptionsWalls(msg, notify = true) {
   optionsWalls = {
     callWall: Number(msg.callWall) || 0,
     putWall: Number(msg.putWall) || 0
   };
-  for (const sink of optionsWallsSinks) {
-    sink.context?.pushData({ ...optionsWalls, ticketOrderLabels });
-  }
+  if (notify) for (const sink of optionsWallsSinks) sink.context?.pushData({ ...optionsWalls, ticketOrderLabels });
 }
 
 registerNativeIndicator({
@@ -1981,8 +2664,8 @@ registerNativeIndicator({
       context.pushData({ ...optionsWalls, ticketOrderLabels });
       optionsWallsSinks.add(this);
     },
-    onBars() {},
-    onViewport() {},
+    onBars() { },
+    onViewport() { },
     // suspend() {},
     // resume() {
     //   this.context?.pushData(optionsWalls);
@@ -1994,8 +2677,8 @@ registerNativeIndicator({
     // }
 
     suspend() { this.context?.pushData(EMPTY_WALLS); },
-    resume()  { this.context?.pushData({ ...optionsWalls, ticketOrderLabels }); },
-    setInputs() {},
+    resume() { this.context?.pushData({ ...optionsWalls, ticketOrderLabels }); },
+    setInputs() { },
     stop() {
       this.context?.pushData(EMPTY_WALLS);
       optionsWallsSinks.delete(this);
@@ -2094,7 +2777,7 @@ registerRendererLayer({
           if (!prices) continue;
           const quantity = Number(drawing.quantity ?? drawing.positionSize?.()) || 0;
           const direction = drawing.direction === "long" ? 1 : -1;
-          const currency = drawing.orderPnlCurrency || (CONFIG.broker === "FYERS" ? "₹" : "$");
+          const currency = drawing.orderPnlCurrency || (CONFIG.broker === "COINBASE" ? "$" : "₹");
           const money = value => `${value >= 0 ? "+" : "−"}${currency}${Math.abs(value).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
           if (drawing.showTargetLabel !== false) {
             const pnl = (prices.target - prices.entry) * quantity * direction;
@@ -2120,10 +2803,17 @@ registerRendererLayer({
 // ── GEX Heatmap indicator ──────────────────────────────────────────
 const GEX_HEATMAP_ID = "options-gex-heatmap";
 const EMPTY_GEX = { spot: 0, levels: [] };
+// const GEX_HEATMAP_DEFAULTS = { displayMode: "Full Background", zoneHeightTicks: 20, zoneWidth: "Right 50%", positiveColor: "#22c55e", negativeColor: "#ef4444", topN: "All", tickSize: 0.01 };
+const GEX_HEATMAP_DEFAULTS = { displayMode: "Level Zones", zoneHeightTicks: 20, zoneWidth: "Visible chart", positiveColor: "#2ac522", negativeColor: "#da4ada", topN: "2", tickSize: 0.01 };
+const GEX_HEATMAP_STORAGE_KEY = "tradingengine.gexHeatmap.v1";
+let gexHeatmapSettings = (() => {
+  try { return { ...GEX_HEATMAP_DEFAULTS, ...JSON.parse(localStorage.getItem(GEX_HEATMAP_STORAGE_KEY) || "{}") }; }
+  catch { return { ...GEX_HEATMAP_DEFAULTS }; }
+})();
 let gexHeatmap = EMPTY_GEX;
 const gexHeatmapSinks = new Set();
 
-function publishGexHeatmap(msg) {
+function publishGexHeatmap(msg, notify = true) {
   const levels = Array.isArray(msg.gexLevels) ? msg.gexLevels : [];
   gexHeatmap = {
     spot: Number(msg.spot) || 0,
@@ -2136,7 +2826,7 @@ function publishGexHeatmap(msg) {
       .filter(l => Number.isFinite(l.strike) && l.strike > 0)
       .map(l => ({ ...l, net: l.call - l.put })),   // +ve = call-dominated, -ve = put-dominated
   };
-  for (const sink of gexHeatmapSinks) sink.context?.pushData(gexHeatmap);
+  if (notify) for (const sink of gexHeatmapSinks) if (!sink.hidden) sink.context?.pushData(gexHeatmap);
 }
 
 registerNativeIndicator({
@@ -2145,21 +2835,35 @@ registerNativeIndicator({
   shortTitle: "GEX Heatmap",
   overlay: true,
   paneHint: "price",
-  inputsSchema: () => [],
-  defaultInputs: () => ({}),
+  inputsSchema: () => [
+    { key: "displayMode", title: "Display Mode", type: "string", defval: GEX_HEATMAP_DEFAULTS.displayMode, options: ["Full Background", "Level Zones"], group: "Appearance" },
+    { key: "zoneHeightTicks", title: "Zone Height (Ticks)", type: "int", defval: 20, min: 1, max: 100, step: 1, group: "Appearance" },
+    { key: "zoneWidth", title: "Zone Width", type: "string", defval: "Right 50%", options: ["Visible chart", "Right 25%", "Right 50%"], group: "Appearance" },
+    { key: "positiveColor", title: "Positive GEX color", type: "color", defval: GEX_HEATMAP_DEFAULTS.positiveColor, group: "Appearance" },
+    { key: "negativeColor", title: "Negative GEX color", type: "color", defval: GEX_HEATMAP_DEFAULTS.negativeColor, group: "Appearance" },
+    { key: "topN", title: "Show Top N Levels", type: "string", defval: "All", options: ["1", "2", "3", "4", "5", "10", "15", "20", "All"], group: "Levels" },
+    { key: "tickSize", title: "Instrument minimum tick size", type: "float", defval: 0.01, min: 0.00000001, step: "any", group: "Appearance" }
+  ],
+  defaultInputs: () => ({ ...gexHeatmapSettings }),
   create: () => ({
     context: null,
+    hidden: false,
     start(context) {
       this.context = context;
       context.emit({});
       context.pushData(gexHeatmap);
       gexHeatmapSinks.add(this);
     },
-    onBars() {},
-    onViewport() {},
-    suspend() { this.context?.pushData(EMPTY_GEX); },
-    resume()  { this.context?.pushData(gexHeatmap); },
-    setInputs() {},
+    onBars() { },
+    onViewport() { },
+    suspend() { this.hidden = true; this.context?.pushData(EMPTY_GEX); },
+    resume() { this.hidden = false; this.context?.pushData(gexHeatmap); },
+    setInputs(inputs) {
+      if (!inputs) return;
+      Object.assign(gexHeatmapSettings, inputs);
+      try { localStorage.setItem(GEX_HEATMAP_STORAGE_KEY, JSON.stringify(gexHeatmapSettings)); } catch { }
+      if (!this.hidden) this.context?.pushData(gexHeatmap);
+    },
     stop() {
       this.context?.pushData(EMPTY_GEX);
       gexHeatmapSinks.delete(this);
@@ -2182,8 +2886,11 @@ registerRendererLayer({
         const dpr = coords.dpr || 1;
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
-        const levels = data?.levels;
+        let levels = data?.levels;
         if (!levels?.length || bounds.height <= 0) return;
+
+        const topN = gexHeatmapSettings.topN === "All" ? 0 : Math.max(0, Number(gexHeatmapSettings.topN) || 0);
+        if (topN) levels = [...levels].sort((a, b) => Math.abs(b.net) - Math.abs(a.net)).slice(0, topN).sort((a, b) => a.strike - b.strike);
 
         // Strike spacing = smallest gap between neighbouring strikes
         let step = Infinity;
@@ -2202,22 +2909,39 @@ registerRendererLayer({
         ctx.clip();
 
         for (const l of levels) {
-          const yTop = coords.priceToY(l.strike + step / 2, scale, bounds);
-          const yBot = coords.priceToY(l.strike - step / 2, scale, bounds);
+          const zone = gexHeatmapSettings.displayMode === "Level Zones";
+          const halfHeight = zone ? Math.max(1, Number(gexHeatmapSettings.zoneHeightTicks) || 3) * Math.max(1e-8, Number(gexHeatmapSettings.tickSize) || 0.01) / 2 : step / 2;
+          let yTop = coords.priceToY(l.strike + halfHeight, scale, bounds);
+          let yBot = coords.priceToY(l.strike - halfHeight, scale, bounds);
           if (!Number.isFinite(yTop) || !Number.isFinite(yBot)) continue;
+          if (zone && yBot - yTop < 16) {
+            const centerY = (yTop + yBot) / 2;
+            yTop = centerY - 8;
+            yBot = centerY + 8;
+          }
           if (yBot < bounds.top || yTop > bounds.top + bounds.height) continue;
 
           const h = Math.max(1, yBot - yTop - 1);
           const t = Math.abs(l.net) / maxAbs;           // 0..1 intensity
-          const rgb = l.net >= 0 ? "34,197,94" : "239,68,68";
+          const opacityStrength = Math.pow(Math.max(0, Math.min(1, t)), 0.35);
+          const color = l.net >= 0 ? gexHeatmapSettings.positiveColor : gexHeatmapSettings.negativeColor;
+          const rgb = color.replace(/^#/, "").match(/.{2}/g)?.map(part => parseInt(part, 16)).join(",") || (l.net >= 0 ? "34,197,94" : "239,68,68");
+
+          if (zone) {
+            const widthMode = gexHeatmapSettings.zoneWidth;
+            const zoneWidth = widthMode === "Right 25%" ? coords.width * 0.25 : widthMode === "Right 50%" ? coords.width * 0.5 : coords.width;
+            ctx.fillStyle = `rgba(${rgb},${(0.03 + opacityStrength * 0.92).toFixed(3)})`;
+            ctx.fillRect(coords.width - zoneWidth, yTop, zoneWidth, h);
+            continue;
+          }
 
           // 1) full-width heat band (faint)
-          ctx.fillStyle = `rgba(${rgb},${(0.04 + t * 0.22).toFixed(3)})`;
+          ctx.fillStyle = `rgba(${rgb},${(0.02 + opacityStrength * 0.32).toFixed(3)})`;
           ctx.fillRect(0, yTop, coords.width, h);
 
           // 2) right-anchored magnitude bar (solid-ish)
-          ctx.fillStyle = `rgba(${rgb},${(0.35 + t * 0.5).toFixed(3)})`;
-          ctx.fillRect(coords.width - t * maxBar, yTop, t * maxBar, h);
+          ctx.fillStyle = `rgba(${rgb},${(0.03 + opacityStrength * 0.92).toFixed(3)})`;
+          ctx.fillRect(coords.width - maxBar, yTop, maxBar, h);
         }
 
         // Spot marker
@@ -2253,7 +2977,7 @@ function computeOiLevels(levels, spot) {
     let pain = 0;
     for (const l of levels) {
       if (k.strike > l.strike) pain += l.callOI * (k.strike - l.strike);
-      if (k.strike < l.strike) pain += l.putOI  * (l.strike - k.strike);
+      if (k.strike < l.strike) pain += l.putOI * (l.strike - k.strike);
     }
     if (pain < best) { best = pain; maxPain = k.strike; }
   }
@@ -2263,7 +2987,7 @@ function computeOiLevels(levels, spot) {
   const above = levels.filter(l => l.strike >= spot && l.callOI > 0);
   const below = levels.filter(l => l.strike <= spot && l.putOI > 0);
   const resistance = (above.length ? pick(above, "callOI") : pick(levels, "callOI")).strike;
-  const support    = (below.length ? pick(below, "putOI")  : pick(levels, "putOI")).strike;
+  const support = (below.length ? pick(below, "putOI") : pick(levels, "putOI")).strike;
 
   return { maxPain, support, resistance };
 }
@@ -2279,7 +3003,7 @@ function computeOiLevels(levels, spot) {
 //   for (const sink of oiProfileSinks) if (!sink.hidden) sink.context?.pushData(oiProfile);
 // }
 
-function publishOiProfile(msg) {
+function publishOiProfile(msg, notify = true) {
   const raw = Array.isArray(msg.oiLevels) ? msg.oiLevels : [];   // was msg.gexLevels
   const spot = Number(msg.spot) || 0;
   const levels = raw
@@ -2287,7 +3011,7 @@ function publishOiProfile(msg) {
     .filter(l => Number.isFinite(l.strike) && l.strike > 0 && (l.callOI > 0 || l.putOI > 0));
 
   oiProfile = { spot, levels, expiry: msg.oiExpiry || "", ...computeOiLevels(levels, spot) };
-  for (const sink of oiProfileSinks) if (!sink.hidden) sink.context?.pushData(oiProfile);
+  if (notify) for (const sink of oiProfileSinks) if (!sink.hidden) sink.context?.pushData(oiProfile);
 }
 
 
@@ -2308,11 +3032,11 @@ registerNativeIndicator({
       context.pushData(oiProfile);
       oiProfileSinks.add(this);
     },
-    onBars() {},
-    onViewport() {},
-    suspend() { this.hidden = true;  this.context?.pushData(EMPTY_OI); },
-    resume()  { this.hidden = false; this.context?.pushData(oiProfile); },
-    setInputs() {},
+    onBars() { },
+    onViewport() { },
+    suspend() { this.hidden = true; this.context?.pushData(EMPTY_OI); },
+    resume() { this.hidden = false; this.context?.pushData(oiProfile); },
+    setInputs() { },
     stop() {
       this.context?.pushData(EMPTY_OI);
       oiProfileSinks.delete(this);
@@ -2445,7 +3169,7 @@ registerRendererLayer({
 
           // Call OI (red) top half, Put OI (green) bottom half
           const cw = (l.callOI / maxOI) * maxBar;
-          const pw = (l.putOI  / maxOI) * maxBar;
+          const pw = (l.putOI / maxOI) * maxBar;
           const isMaxC = l.strike === data.resistance;
           const isMaxP = l.strike === data.support;
 
@@ -2458,19 +3182,19 @@ registerRendererLayer({
           if (band >= 22 || isMaxC || isMaxP) {
             ctx.fillStyle = "rgba(255,255,255,0.8)";
             if (l.callOI > 0) ctx.fillText(fmtOI(l.callOI), rightX - cw - 4, yTop + barH / 2);
-            if (l.putOI  > 0) ctx.fillText(fmtOI(l.putOI),  rightX - pw - 4, yTop + barH * 1.5 + 1);
+            if (l.putOI > 0) ctx.fillText(fmtOI(l.putOI), rightX - pw - 4, yTop + barH * 1.5 + 1);
           }
         }
 
         // ── Max Pain / Support / Resistance lines ──
         const marks = [
           { price: data.resistance, label: "Resistance", color: "239,68,68", dash: [6, 4] },
-          { price: data.support,    label: "Support",    color: "34,197,94", dash: [6, 4] },
-          { price: data.maxPain,    label: "Max Pain",   color: "250,204,21", dash: [] },
+          { price: data.support, label: "Support", color: "34,197,94", dash: [6, 4] },
+          { price: data.maxPain, label: "Max Pain", color: "250,204,21", dash: [] },
         ].filter(m => m.price > 0)
-         .map(m => ({ ...m, y: coords.priceToY(m.price, scale, bounds) }))
-         .filter(m => Number.isFinite(m.y))
-         .sort((a, b) => a.y - b.y);
+          .map(m => ({ ...m, y: coords.priceToY(m.price, scale, bounds) }))
+          .filter(m => Number.isFinite(m.y))
+          .sort((a, b) => a.y - b.y);
 
         ctx.textAlign = "left";
         ctx.font = "bold 10px sans-serif";
@@ -2531,12 +3255,15 @@ window.velaWorkspace = workspace;
 const topbar = document.querySelector('.vela-widget-topbar');
 
 if (topbar) {
+  const chartArea = document.getElementById("chart-area");
+  const chartTabs = document.getElementById("multichart-tabs");
+  if (chartArea && chartTabs) chartArea.insertBefore(topbar, chartTabs);
   const logo = document.createElement('img');
   logo.className = 'venom-logo';
   logo.src = '/favicon2.png?v=2';
   logo.alt = 'VenomCandle';
   logo.title = 'VenomCandle';
-  logo.style.width = '120px'; 
+  logo.style.width = '120px';
   logo.style.height = 'auto';
   topbar.insertBefore(logo, topbar.firstChild);
 
@@ -2750,7 +3477,7 @@ function installOrderEntry() {
     const entry = type === "Market" ? latestPrice() : type === "Stop" ? Number(field("trigger").value) : Number(field("entry").value);
     const sign = field("side").value === "buy" ? 1 : -1;
     const quantity = estimatedOrderQuantity(entry, Number(field("stop").value));
-    const currency = CONFIG.broker === "FYERS" ? "₹" : "$";
+    const currency = CONFIG.broker === "COINBASE" ? "$" : "₹";
     const pnl = level === "target" ? (price - entry) * quantity * sign : level === "stop" ? (price - entry) * quantity * sign : 0;
     const quantityText = Number(quantity).toLocaleString("en-IN", { maximumFractionDigits: 8 });
     const label = level === "entry" ? `Entry ${field("side").value.toUpperCase()} ${quantityText} @ ${prettyPrice(price)}` : `${level === "target" ? "TP" : "SL"} ${quantityText} ${pnl >= 0 ? "+" : "−"}${currency}${Math.abs(pnl).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} @ ${prettyPrice(price)}`;
@@ -2924,9 +3651,84 @@ function installOrderEntry() {
   });
 }
 installOrderEntry();
-workspace.chart.on("market:changed", ({ symbol }) => {
+function persistMultichartSlots() {
+  try { localStorage.setItem(MULTICHART_STORAGE_KEY, JSON.stringify({ slots: multichartSlots, activeId: activeMultichartSlotId })); } catch { }
+}
+function renderMultichartTabs() {
+  const bar = document.getElementById("multichart-tabs");
+  const add = document.getElementById("multichart-add");
+  if (!bar || !add) return;
+  bar.querySelectorAll(".multichart-tab").forEach(tab => tab.remove());
+  for (const slot of multichartSlots) {
+    const tab = document.createElement("button");
+    tab.type = "button";
+    tab.className = `multichart-tab${slot.id === activeMultichartSlotId ? " active" : ""}`;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(slot.id === activeMultichartSlotId));
+    tab.dataset.chartId = slot.id;
+    const label = document.createElement("span");
+    label.textContent = slot.symbol.replace(/^[A-Z]+:/i, "");
+    tab.append(label);
+    if (multichartSlots.length > 1) {
+      const close = document.createElement("span");
+      close.className = "multichart-tab-close";
+      close.textContent = "×";
+      close.setAttribute("aria-label", `Close ${label.textContent}`);
+      tab.append(close);
+    }
+    bar.insertBefore(tab, add);
+  }
+  add.disabled = multichartSlots.length >= MAX_MULTICHART_SLOTS;
+  persistMultichartSlots();
+}
+function addMultichartSlot() {
+  if (multichartSlots.length >= MAX_MULTICHART_SLOTS) return;
+  const slot = { id: `chart-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, symbol: CONFIG.symbol };
+  multichartSlots.push(slot);
+  activeMultichartSlotId = slot.id;
+  renderMultichartTabs();
+}
+async function activateMultichartSlot(id) {
+  const slot = multichartSlots.find(item => item.id === id);
+  if (!slot) return;
+  activeMultichartSlotId = slot.id;
+  renderMultichartTabs();
+  await switchChartSymbol(slot.symbol);
+}
+async function closeMultichartSlot(id) {
+  if (multichartSlots.length <= 1) return;
+  const index = multichartSlots.findIndex(item => item.id === id);
+  if (index < 0) return;
+  const wasActive = multichartSlots[index].id === activeMultichartSlotId;
+  multichartSlots.splice(index, 1);
+  if (wasActive) activeMultichartSlotId = multichartSlots[Math.max(0, index - 1)].id;
+  renderMultichartTabs();
+  if (wasActive) await switchChartSymbol(multichartSlots.find(item => item.id === activeMultichartSlotId).symbol);
+}
+document.getElementById("multichart-add")?.addEventListener("click", addMultichartSlot);
+document.getElementById("multichart-tabs")?.addEventListener("click", event => {
+  const tab = event.target.closest(".multichart-tab");
+  if (!tab) return;
+  if (event.target.closest(".multichart-tab-close")) closeMultichartSlot(tab.dataset.chartId).catch(console.warn);
+  else activateMultichartSlot(tab.dataset.chartId).catch(console.warn);
+});
+renderMultichartTabs();
+workspace.chart.on("market:changed", ({ symbol, timeframe, prev }) => {
+  if (timeframe) CONFIG.timeframe = String(timeframe);
   const selected = String(symbol || "").replace(/^(fyers|coinbase):/i, "");
-  switchChartSymbol(symbolKey(selected), true).catch(console.warn);
+  const nextSymbol = symbolKey(selected);
+  const activeSlot = multichartSlots.find(slot => slot.id === activeMultichartSlotId);
+  if (activeSlot && nextSymbol && activeSlot.symbol !== nextSymbol) {
+    activeSlot.symbol = nextSymbol;
+    renderMultichartTabs();
+  }
+  switchChartSymbol(nextSymbol, true).catch(console.warn);
+  const previousSymbol = symbolKey(String(prev?.symbol || "").replace(/^(fyers|coinbase):/i, ""));
+  const sameSymbol = nextSymbol === previousSymbol;
+  const timeframeChanged = timeframe && String(timeframe) !== String(prev?.timeframe);
+  if (sameSymbol && timeframeChanged && historyBars.length) {
+    Promise.resolve(workspace.chart.setMarket({ bars: historyBars.length })).catch(console.warn);
+  }
 });
 // The workspace option alone does not initialize the chart's time scale.
 workspace.chart.renderer?.set("timezone", CONFIG.timezone);
@@ -2989,6 +3791,7 @@ function applyChartStyle(style) {
   if (!style || style === activeChartStyle) return;
   activeChartStyle = style;
   if (style === FOOTPRINT_CHART_TYPE) {
+    requestFootprintHistory();
     syncFootprintVolumeBars(true);
     let latestFootprintTime = -Infinity;
     for (const time of footprintCandlesByTime.keys()) {
@@ -3013,10 +3816,11 @@ workspace.chart.addNativeIndicator(BACKEND_VP_TYPE);
 workspace.chart.addNativeIndicator(BOOK_LAYER_ID);
 liquidityHeatmapHandle = workspace.chart.addNativeIndicator(LIQUIDITY_HEATMAP_ID);
 workspace.chart.addNativeIndicator(BIG_TRADES_LAYER_ID);
+workspace.chart.addNativeIndicator(STACKED_IMBALANCE_ID);
 workspace.chart.addNativeIndicator("vwap");
 workspace.chart.addNativeIndicator(OPTIONS_WALLS_ID);
 workspace.chart.addNativeIndicator(GEX_HEATMAP_ID);
-workspace.chart.addNativeIndicator(OI_PROFILE_ID); 
+workspace.chart.addNativeIndicator(OI_PROFILE_ID);
 
 // RendererControl doesn't expose the internal price-style callback. Watch the
 // public style selector instead, which is updated by Vela for every UI change.
@@ -3356,11 +4160,19 @@ function applyFlowToCandle(msg, notifyChart = true) {
   currentCandle.buy = (Number(currentCandle.buy) || 0) + buy;
   currentCandle.sell = (Number(currentCandle.sell) || 0) + sell;
 
-  const footprint = updateLiveFootprint(
-    minuteTs,
-    msg.footprint,
-    msg.footprint_tick_size
-  );
+  let footprint = null;
+  try {
+    footprint = updateLiveFootprint(
+      minuteTs,
+      msg.footprint,
+      msg.footprint_tick_size,
+      msg.max_footprint_levels
+    );
+  } catch (error) {
+    // A malformed footprint update must not prevent the ordinary candle from
+    // being stored and delivered to the chart.
+    console.warn("Skipping invalid live footprint update:", error);
+  }
   if (footprint) {
     // Footprint prices are rounded to display buckets (for BTC this can be
     // $50), so they must not expand candle OHLC beyond the actual live prices.
@@ -3370,13 +4182,19 @@ function applyFlowToCandle(msg, notifyChart = true) {
   storeLiveCandle(currentCandle);
   if (notifyChart) queueChartCacheWrite();
 
+  // Deliver each subscribed symbol's bar to its own provider listeners even
+  // while another tab is active. BrokerDataProvider filters these callbacks by
+  // their captured base symbol, so a hidden tab cannot feed the visible tab.
+  for (const l of flowListeners) {
+    if (l.active) l.onBar({ ...currentCandle });
+  }
+
   if (notifyChart) {
     onBigTradeFlow(msg);
-    for (const l of flowListeners) {
-      if (l.active) l.onBar({ ...currentCandle });
-    }
     for (const sink of volumeDeltaSinks) sink.refresh();
     if (activeChartStyle === FOOTPRINT_CHART_TYPE) syncFootprintVolumeBars(true);
+  } else {
+    withBigTradeSymbol(CONFIG.symbol, () => onBigTradeFlow(msg, false));
   }
 }
 
@@ -3385,9 +4203,10 @@ function routeFlowBySymbol(msg) {
     applyFlowToCandle(msg);
     return;
   }
+  const routedSymbol = symbolKey(msg.symbol);
+  if (!multichartSlots.some(slot => slot.symbol === routedSymbol)) return;
   const active = { symbol: CONFIG.symbol, bars: historyBars, current: currentCandle, live: liveFootprints, footprints: footprintCandlesByTime };
   cacheActiveChart(false, false);
-  const routedSymbol = symbolKey(msg.symbol);
   const cached = chartCache.get(routedSymbol) || { bars: [], current: null, liveFootprints: [], footprints: [] };
   CONFIG.symbol = routedSymbol;
   historyBars = cached.bars || [];
@@ -3406,11 +4225,23 @@ function routeFlowBySymbol(msg) {
 
 // ── History handler ───────────────────────────────────────────────────
 function handleHistory(msg) {
-  // console.log("history msg", new Date().toISOString(), msg.symbol, msg.candles?.length);
-  if (msg.symbol && symbolKey(msg.symbol) !== symbolKey(CONFIG.symbol)) return;
+  const responseSymbol = symbolKey(msg.symbol || CONFIG.symbol);
+  console.info("[chart-debug] history received", {
+    symbol: responseSymbol,
+    activeSymbol: symbolKey(CONFIG.symbol),
+    candles: Array.isArray(msg.candles) ? msg.candles.length : "missing"
+  });
+  if (msg.symbol && responseSymbol !== symbolKey(CONFIG.symbol)) {
+    console.warn("[chart-debug] history ignored: symbol mismatch", responseSymbol, CONFIG.symbol);
+    return;
+  }
   const bars = normalizeHistory(msg.candles);
   const liveBar = currentCandle?.isLive && isFreshLiveTimestamp(currentCandle.time) ? currentCandle : null;
   historyBars = bars;
+  for (const bar of historyBars) {
+    const footprintCandle = footprintCandlesByTime.get(Number(bar.time));
+    if (footprintCandle?.footprint) bar.footprint = footprintCandle.footprint;
+  }
   currentCandle = null;
   const latestHistoryTime = bars.length ? Number(bars[bars.length - 1].time) : -Infinity;
   if (liveBar && liveBar.time >= latestHistoryTime) {
@@ -3430,7 +4261,6 @@ function handleHistory(msg) {
     // depth forces Vela to reload the provider's now-populated history.
     Promise.resolve(workspace.chart.setMarket({
       symbol: `${providerPrefix}${CONFIG.symbol}`,
-      timeframe: CONFIG.timeframe,
       bars: Math.max(1, historyBars.length)
     })).catch(console.warn);
   }
@@ -3439,15 +4269,29 @@ function handleHistory(msg) {
 
 // The backend sends full snapshots to new clients, then only changed price levels.
 const backendVpLevels = new Map();
+const backendVpStatesBySymbol = new Map();
+function saveBackendVolumeProfileState(symbol) {
+  backendVpStatesBySymbol.set(symbol, { levels: new Map(backendVpLevels), profile: backendVp });
+}
+function restoreBackendVolumeProfileState(symbol) {
+  backendVpLevels.clear();
+  const state = backendVpStatesBySymbol.get(symbol);
+  if (state?.levels) for (const [price, level] of state.levels) backendVpLevels.set(price, level);
+  publishBackendVolumeProfile(state?.profile || { levels: [], poc: 0, vah: 0, val: 0, step: 0.01 });
+}
 function applyBackendVolumeProfile(msg) {
-  if (msg.symbol && symbolKey(msg.symbol) !== symbolKey(CONFIG.symbol)) return;
   if (!Array.isArray(msg.levels)) return;
-  if (msg.type === "vp_snapshot") backendVpLevels.clear();
+  const symbol = symbolKey(msg.symbol || CONFIG.symbol);
+  const isActive = symbol === symbolKey(CONFIG.symbol);
+  if (!isActive && !multichartSlots.some(slot => slot.symbol === symbol)) return;
+  const state = backendVpStatesBySymbol.get(symbol);
+  const levels = isActive ? backendVpLevels : new Map(state?.levels || []);
+  if (msg.type === "vp_snapshot") levels.clear();
 
   for (const level of msg.levels) {
     const price = Number(level.p);
     if (!Number.isFinite(price)) continue;
-    backendVpLevels.set(price, {
+    levels.set(price, {
       p: price,
       b: Number(level.b) || 0,
       s: Number(level.s) || 0,
@@ -3456,13 +4300,14 @@ function applyBackendVolumeProfile(msg) {
   }
 
   const profile = {
-    levels: [...backendVpLevels.values()],
+    levels: [...levels.values()],
     poc: Number(msg.poc) || 0,
     vah: Number(msg.vah) || 0,
     val: Number(msg.val) || 0,
     step: Number(msg.step) > 0 ? Number(msg.step) : 0.01
   };
-  publishBackendVolumeProfile(profile);
+  backendVpStatesBySymbol.set(symbol, { levels: new Map(levels), profile });
+  if (isActive) publishBackendVolumeProfile(profile);
 }
 
 function applyDepthSnapshot(msg) {
@@ -3492,34 +4337,67 @@ setInterval(() => {
 // ── WebSocket backend ─────────────────────────────────────────────────
 function connectBackend() {
   const scheme = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${scheme}://${location.host}${CONFIG.websocketPath}`);
+  const socketUrl = `${scheme}://${location.host}${CONFIG.websocketPath}`;
+  console.info("[chart-debug] connecting backend websocket", socketUrl);
+  ws = new WebSocket(socketUrl);
 
   ws.onopen = () => {
+    console.info("[chart-debug] backend websocket connected", CONFIG.symbol);
     ws.send(JSON.stringify({ type: "depth_request" }));
     ws.send(JSON.stringify({ type: "select_symbol", symbol: CONFIG.symbol, request_id: chartRequestId }));
-    ws.send(JSON.stringify({ type: "options_request", symbol: CONFIG.symbol }));
+    ws.send(JSON.stringify({ type: "time_sales_request", symbol: CONFIG.symbol }));
+    requestFootprintHistory();
+    for (const symbol of new Set(multichartSlots.map(slot => slot.symbol))) {
+      ws.send(JSON.stringify({ type: "options_request", symbol }));
+    }
   };
-  ws.onclose = () => {
+  ws.onclose = event => {
+    console.warn("[chart-debug] backend websocket closed", event.code, event.reason);
     clearOrderBook();
     setTimeout(connectBackend, CONFIG.reconnectMs);
   };
-  ws.onerror = () => {
+  ws.onerror = event => {
+    console.error("[chart-debug] backend websocket error", event);
     clearOrderBook();
   };
   ws.onmessage = e => {
     let msg;
     try { msg = JSON.parse(e.data); } catch { return; }
 
-    if (msg.type === "history") handleHistory(msg);
+    if (msg.type === "time_sales_snapshot") {
+      if (symbolKey(msg.symbol) === symbolKey(CONFIG.symbol)) {
+        timeSalesMaxRows = Math.max(1, Number(msg.max_rows) || timeSalesMaxRows);
+        acceptTimeSalesTrades(msg.trades, true);
+      }
+    }
+    else if (msg.type === "time_sales") {
+      if (symbolKey(msg.symbol) === symbolKey(CONFIG.symbol)) acceptTimeSalesTrades([msg]);
+    }
+    else if (msg.type === "history") handleHistory(msg);
+    else if (msg.type === "historical_footprint") handleHistoricalFootprint(msg);
+    else if (msg.type === "historical_big_trades") receiveHistoricalBigTradeChunk(msg);
+    else if (msg.type === "historical_big_trades_unavailable") {
+      if (Number(msg.request_id) === historicalBigTradeRequestId) {
+        const symbol = symbolKey(msg.symbol || CONFIG.symbol);
+        historicalTickDataReady = false;
+        historicalTickDataReadySymbols.delete(symbol);
+        requestedFootprintHistory.delete(symbol);
+        requestHistoricalBigTrades();
+        requestFootprintHistory(symbol);
+      }
+    }
     else if (msg.type === "flow") routeFlowBySymbol(msg);
     else if (msg.type === "vp" || msg.type === "vp_snapshot") applyBackendVolumeProfile(msg);
     else if (msg.type === "depth") applyDepthSnapshot(msg);
     else if (msg.type === "options_gex") {
-      if (msg.symbol && symbolKey(msg.symbol) !== symbolKey(CONFIG.symbol)) return;
+      const symbol = symbolKey(msg.symbol || CONFIG.symbol);
+      if (!multichartSlots.some(slot => slot.symbol === symbol)) return;
+      optionsStateBySymbol.set(symbol, msg);
+      if (symbol !== symbolKey(CONFIG.symbol)) return;
       publishOptionsWalls(msg);
-      publishGexHeatmap(msg); 
+      publishGexHeatmap(msg);
       publishOiProfile(msg);
-     
+
 
     }
     else if (msg.type === "tbt_proto") {
@@ -3544,6 +4422,7 @@ window.tradingChart = {
 };
 
 // ── Kick off ──────────────────────────────────────────────────────────
-connectBackend();
+if (document.getElementById("broker-connect")?.hidden) connectBackend();
+else document.addEventListener("broker:connected", connectBackend, { once: true });
 
 

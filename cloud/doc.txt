@@ -1,0 +1,14 @@
+files in this folder run in cloud to fetch live ticks for nifty 100 stocks from 4/11/26
+
+
+Tick data columns
+#	Column	Stores
+1	time	Tick timestamp (YYYY-MM-DD HH:MM:SS)
+2	ltp	Last Traded Price
+3	top_bid	Best available buying price
+4	top_ask	Best available selling price
+5	ask_vol	Quantity available at best ask
+6	bid_vol	Quantity available at best bid
+7	type	Tick type (integer)                   0 = agressive selling ,1 = buying
+58	trade_qty	Trade quantity                    agressive buying/selling vol
+9	recv_ts	Timestamp when your collector received the tick

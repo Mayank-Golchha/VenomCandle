@@ -33,7 +33,10 @@ namespace providers::fyers {
 void requestSymbolSubscription(const std::string& rawSymbol) {
     const std::string symbol = normalizeSymbol(rawSymbol);
     std::lock_guard<std::mutex> lock(g_subscriptionsMutex);
-    if (!g_liveWs || !g_subscribedSymbols.insert(symbol).second) return;
+    const bool added = g_subscribedSymbols.insert(symbol).second;
+    // Browser choices can arrive while the startup screen is being completed,
+    // before the provider WebSocket is ready. Keep those symbols queued.
+    if (!g_liveWs || !added) return;
     std::vector<const char*> symbols;
     symbols.reserve(g_subscribedSymbols.size());
     for (const auto& item : g_subscribedSymbols) symbols.push_back(item.c_str());
@@ -112,8 +115,14 @@ void onError(fyers_data_ws_t*, int code, const char* message)
 
 void onConnect(fyers_data_ws_t* ws)
 {
-    { std::lock_guard<std::mutex> lock(g_subscriptionsMutex); g_liveWs = ws; }
-    providers::fyers::requestSymbolSubscription(DEFAULT_SYMBOL);
+    std::lock_guard<std::mutex> lock(g_subscriptionsMutex);
+    g_liveWs = ws;
+    g_subscribedSymbols.insert(normalizeSymbol(DEFAULT_SYMBOL));
+    std::vector<const char*> symbols;
+    symbols.reserve(g_subscribedSymbols.size());
+    for (const auto& item : g_subscribedSymbols) symbols.push_back(item.c_str());
+    const fyers_error_t err = fyers_data_ws_subscribe(g_liveWs, symbols.data(), symbols.size(), FYERS_DATA_TYPE_SYMBOL_UPDATE, 11);
+    std::printf("[FYERS] Initial subscriptions: %zu symbols (result=%d)\n", symbols.size(), err);
 }
 
 void onClose(fyers_data_ws_t*, const char* reason)
